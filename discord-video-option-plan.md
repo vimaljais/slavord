@@ -2,14 +2,26 @@
 
 ## Decision
 
-Discord does not provide a supported bot API for enabling a camera, starting
-Go Live, or transmitting a screen-share video stream. `@discordjs/voice`
-supports sending and receiving audio. It exposes video SSRC metadata for users,
-but no public API for a bot to publish video.
+Discord voice channels expose a **Video** permission. In the API this is
+`PermissionFlagsBits.Stream` (`1 << 9`), documented as allowing a member to Go
+Live. Granting it to Mac is harmless and would be required if Discord supported
+bot video, but a permission only authorizes a capability; it does not provide a
+media transport implementation.
+
+Discord currently blocks video publication from bot tokens and does not provide
+a supported bot API for enabling a camera, starting Go Live, or transmitting a
+screen-share video stream. `@discordjs/voice` supports sending and receiving
+audio. It exposes users' video SSRC metadata and Discord exposes `self_video`
+and `self_stream` voice-state fields, but neither API lets a bot publish video.
+
+An unofficial video transport exists, but its own documentation says it does
+not work with bot tokens. It requires a user token through a self-bot client and
+warns that the account may be permanently banned. It is therefore not an
+acceptable implementation path for Mac.
 
 Do not build against undocumented user-account or private gateway protocols.
-Those approaches are fragile, may violate Discord policy, and would need to
-track Discord's end-to-end encrypted media protocol.
+Those approaches violate Discord's account automation rules, are fragile, and
+would need to track Discord's end-to-end encrypted media protocol.
 
 Mac can still show visual output through two supported surfaces:
 
