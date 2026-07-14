@@ -195,7 +195,7 @@ than infer an ordering when overlapping speech changes meaning.
 
 Use a dedicated session plus one of these modes:
 
-- **Default:** users prefix requests with the bot name, such as "Orbit, run this
+- **Default:** users prefix requests with the bot name, such as "Mac, run this
   in Python."
 - **Conversation mode:** after direct activation, keep a 30-second follow-up
   window where the same user need not repeat the name.

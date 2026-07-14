@@ -12,6 +12,18 @@ export const commands = [
         .setRequired(true),
     ),
   new SlashCommandBuilder()
+    .setName("join")
+    .setDescription("Join your current voice channel and start the listening session."),
+  new SlashCommandBuilder()
+    .setName("leave")
+    .setDescription("End the active voice session and discard its in-memory state."),
+  new SlashCommandBuilder()
+    .setName("listen")
+    .setDescription("Explicitly enable listening for the active voice session."),
+  new SlashCommandBuilder()
+    .setName("stop")
+    .setDescription("Immediately pause listening without leaving voice."),
+  new SlashCommandBuilder()
     .setName("status")
     .setDescription("Check the bot and sandbox status."),
   new SlashCommandBuilder()

@@ -2,3 +2,8 @@ node_modules/
 dist/
 .env
 *.log
+.runtime/
+.venv/
+__pycache__/
+*.pyc
+apps/ai-runtime/voices/

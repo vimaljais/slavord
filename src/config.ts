@@ -26,3 +26,19 @@ export function optionalPositiveInteger(name: string): number | undefined {
   const parsed = Number(value);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
+
+export function optionalNumberInRange(
+  name: string,
+  minimum: number,
+  maximum: number,
+): number | undefined {
+  const value = process.env[name];
+  if (value === undefined) {
+    return undefined;
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < minimum || parsed > maximum) {
+    throw new Error(`${name} must be a number between ${minimum} and ${maximum}.`);
+  }
+  return parsed;
+}

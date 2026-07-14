@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ConversationAgent } from "../src/agent/conversation-agent.ts";
-import type { ChatMessage } from "../src/llm/nvidia-nim-client.ts";
+import {
+  ConversationAgent,
+  formatSpokenResponse,
+  shouldOfferExecution,
+} from "../src/agent/conversation-agent.ts";
+import type { ChatMessage, ChatTool } from "../src/llm/nvidia-nim-client.ts";
 
 test("answers directly without executing code", async () => {
+  let offeredTools: ChatTool[] | undefined;
   const agent = new ConversationAgent(
-    { complete: async () => ({ role: "assistant", content: "A tuple is immutable." }) },
+    {
+      complete: async (_messages, tools) => {
+        offeredTools = tools;
+        return { role: "assistant", content: "A tuple is immutable." };
+      },
+    },
     { execute: async () => { throw new Error("must not execute"); } },
   );
 
@@ -13,6 +23,7 @@ test("answers directly without executing code", async () => {
     text: "A tuple is immutable.",
     executions: [],
   });
+  assert.equal(offeredTools, undefined);
 });
 
 test("executes a NIM tool call and returns the grounded final answer", async () => {
@@ -113,4 +124,31 @@ test("rejects malformed tool arguments before sandbox execution", async () => {
   );
 
   await assert.rejects(() => agent.run("Run something"), /malformed execute_code arguments/);
+});
+
+test("keeps spoken responses short and strips non-speech formatting", () => {
+  const longThirdSentence = "This third sentence must never be spoken because the answer is already complete.";
+  assert.equal(
+    formatSpokenResponse(`**Paris** is the capital. It's in northern France. ${longThirdSentence}`),
+    "Paris is the capital. It's in northern France.",
+  );
+  const capped = formatSpokenResponse(`Here is the answer: ${"detail ".repeat(80)}`);
+  assert.ok(capped.length <= 260);
+  assert.match(capped, /\.\.\.$/);
+  assert.equal(
+    formatSpokenResponse("पहला वाक्य। दूसरा वाक्य। तीसरा वाक्य नहीं बोलना चाहिए।"),
+    "पहला वाक्य। दूसरा वाक्य।",
+  );
+});
+
+test("offers code execution only for explicit coding intent", () => {
+  assert.equal(shouldOfferExecution("Why is the sky blue?"), false);
+  assert.equal(shouldOfferExecution("How are you today?"), false);
+  assert.equal(shouldOfferExecution("What can you help me with?"), false);
+  assert.equal(shouldOfferExecution("What is Python used for?"), false);
+  assert.equal(shouldOfferExecution("Explain code execution"), false);
+  assert.equal(shouldOfferExecution("Calculate 37 times 41"), true);
+  assert.equal(shouldOfferExecution("Run this in Python"), true);
+  assert.equal(shouldOfferExecution("Use JavaScript to compute the total"), true);
+  assert.equal(shouldOfferExecution("इसका हिसाब लगाओ"), true);
 });

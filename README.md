@@ -23,7 +23,7 @@ Set `NVIDIA_API_KEY` in your shell or an untracked `.env` file. The application 
 
 ```dotenv
 NVIDIA_NIM_BASE_URL=https://integrate.api.nvidia.com/v1
-NVIDIA_NIM_MODEL=google/gemma-4-31b-it
+NVIDIA_NIM_MODEL=meta/llama-3.1-8b-instruct
 ```
 
 With the Sandbox Orchestrator running, send a text prompt through NVIDIA NIM:
@@ -51,10 +51,14 @@ npm run bot
 Available commands:
 
 - `/ask prompt:<text>` sends a request to NVIDIA NIM and attaches generated code and complete sandbox results when code is executed.
+- `/join` connects to the caller's current voice channel, enables listening state, and posts a visible consent notice.
+- `/listen` resumes audio capture and transcription after `/stop`.
+- `/stop` immediately disables listening state without disconnecting.
+- `/leave` destroys the connection and discards in-memory voice-session state.
 - `/status` checks the bot configuration and live sandbox health.
 - `/reset` clears the channel's in-memory state.
 
-The bot requests only View Channels, Send Messages, Attach Files, Connect, and Speak. It does not require Administrator or privileged Gateway intents. The current text slice uses only the standard Guilds intent; voice state access will be enabled when the voice transport is implemented.
+The bot requests only View Channels, Send Messages, Attach Files, Connect, and Speak. It does not require Administrator or privileged Gateway intents. Voice transport uses the standard Guilds and Guild Voice States intents.
 
 Run the classification tests without a live orchestrator:
 
@@ -62,4 +66,49 @@ Run the classification tests without a live orchestrator:
 npm test
 ```
 
-The next slice adds voice join/leave and session state around this tested Discord text transport.
+While listening is enabled, the bot subscribes separately to each speaker, ends an utterance after 600 ms of silence, rejects clips shorter than 250 ms, limits clips to 30 seconds, converts Discord's 48 kHz stereo audio to 16 kHz mono WAV, and discards the audio after transcription.
+
+## Speech-to-text runtime
+
+The local FastAPI service loads multilingual `openai/whisper-large-v3-turbo` on the ROCm GPU and accepts 16 kHz mono WAV at `POST /v1/transcriptions`. It automatically detects English or Hindi and returns `language: "en"` or `language: "hi"`. On this WSL machine, the runtime enables `HSA_ENABLE_DXG_DETECTION=1` so PyTorch can see the RX 9070 XT.
+
+The environment currently reuses the verified ROCm PyTorch installation at `/home/mini/projects/job-ops/gpu/.venv` through a local `.pth` file, while keeping FastAPI and Transformers dependencies isolated under `apps/ai-runtime/.venv`.
+
+```bash
+npm run ai-runtime
+npm run bot
+```
+
+Join a Discord voice channel and run `/join`. Listening starts immediately. In English, say “Mac, calculate six times seven.” In Hindi, say “मैक, आसमान नीला क्यों है?” Mac answers in the same language using local Kokoro voices and speaks in the voice channel. Voice turns do not post transcripts or responses in the text channel. `/ask` remains text-based.
+
+Kokoro chooses its phonemizer from the generated response script: Latin-script responses use the English voice and Devanagari responses use the Hindi voice. Whisper's detected language is logged for diagnostics but cannot route English text through Hindi pronunciation when detection is uncertain.
+
+The AI runtime loads the shared 82M-parameter `hexgrad/Kokoro-82M` model on CPU alongside Whisper on the ROCm GPU. Kokoro uses `af_heart` for English and `hf_alpha` for Hindi, generates 24 kHz audio, and is substantially more natural than the former Piper voice. Model weights and voices download automatically on first startup. Install dependencies with:
+
+```bash
+apps/ai-runtime/.venv/bin/pip install -r apps/ai-runtime/requirements.txt
+```
+
+Set `KOKORO_ENGLISH_VOICE`, `KOKORO_HINDI_VOICE`, or `KOKORO_SPEED` to tune speech. Other bundled Hindi choices include `hf_beta`, `hm_omega`, and `hm_psi`. `TTS_BASE_URL` defaults to `AI_RUNTIME_BASE_URL`. Speech is converted in-process to Discord's 48 kHz stereo PCM, so FFmpeg is not required.
+
+Spoken answers are limited to two sentences and 260 characters. Broad questions receive the key point first instead of a long monologue. During playback, ordinary microphone activity is captured but does not stop Mac by itself. Say “stop”, “stop speaking”, or “Mac, stop” in English; say “रुको”, “चुप”, or “मैक, बोलना बंद करो” in Hindi. A new valid request beginning with “Mac” or “मैक” also interrupts the current answer after transcription.
+
+The default hosted model is `meta/llama-3.1-8b-instruct`, with thinking disabled and a 512-token generation limit. In a local API Catalog benchmark it returned a short answer in about 0.37 seconds and a valid `execute_code` tool call in about 0.44 seconds. The previously configured `z-ai/glm-5.2` took about 1.73 and 3.28 seconds respectively. Actual latency still depends on NVIDIA queueing, transcription length, and whether sandbox execution is requested.
+
+Mac is a general conversational assistant first. General knowledge, explanations, advice, brainstorming, casual conversation, and questions about programming are answered directly. The sandbox tool is offered to the model only when the user explicitly asks to calculate, run, execute, or test something, which prevents ordinary conversation from being misclassified as code execution.
+
+Logs are JSON lines and intentionally omit tokens, raw audio, generated code, full transcripts, and model responses. Useful events include `speaker_started`, `utterance_captured`, `transcription_started`, `transcription_completed`, `activation_rejected`, `voice_agent_turn_started`, `speech_synthesis_started`, `speech_synthesis_completed`, `playback_started`, `playback_completed`, `playback_interrupted`, and `voice_agent_turn_completed`.
+
+For an accepted request, the expected bot log sequence is:
+
+```text
+command_received -> connection_start -> connection_ready -> listening_changed
+speaker_started -> utterance_captured -> transcription_started
+transcription_completed -> voice_agent_turn_started -> speech_synthesis_started
+speech_synthesis_completed -> playback_started -> playback_completed
+voice_agent_turn_completed
+```
+
+If speech does not begin with “Mac” or “मैक”, the sequence ends with `activation_rejected`. If the AI runtime is unavailable, it ends with `utterance_pipeline_failed`. `/status` reports sandbox, speech-to-text model/GPU, connection, and listening readiness independently.
+
+Only one bot process may run from this workspace. A second `npm run bot` now exits with the PID of the existing process instead of racing to answer the same Discord interaction. Voice activation uses `VOICE_MIN_CONFIDENCE=0.35` by default; values from `0` to `1` are accepted when tuning for a microphone or room. Rejected activation logs include both the measured confidence and configured threshold. For temporary speech-recognition debugging, set `LOG_TRANSCRIPTS=true`; this adds the recognized text to `transcription_completed`. Leave it false normally so transcripts are not written to logs.

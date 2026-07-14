@@ -12,6 +12,7 @@ import {
 } from "../llm/nvidia-nim-client.ts";
 
 const MAX_TOOL_OUTPUT_BYTES = 16 * 1_024;
+const MAX_SPOKEN_CHARACTERS = 260;
 
 export type AgentExecution = {
   language: ExecuteCodeLanguage;
@@ -45,8 +46,8 @@ const EXECUTE_CODE_TOOL: ChatTool = {
   },
 };
 
-const SYSTEM_PROMPT = `You are a concise conversation agent. You have one tool, execute_code.
-Use it for requested calculations, demonstrations, and code execution. Never claim code ran unless a tool result says kind is success, code_failure, or timeout. Distinguish code failures from sandbox infrastructure failures. Do not produce code intended to escape the sandbox or attack systems. Keep the final spoken-style summary brief; preserve exact results.`;
+const SYSTEM_PROMPT = `You are Mac, a friendly general-purpose conversational voice assistant.
+Answer in the same language as the user: use natural Devanagari Hindi for Hindi or Hinglish requests, and English for English requests. Answer general knowledge, explanations, advice, brainstorming, and casual conversation directly from your knowledge. You are not a coding-only bot, and you must never say that you need to execute code to answer an ordinary question. When the execute_code tool is available, use it only because the user explicitly asked to run, execute, calculate, test, or demonstrate code. Never use it merely to answer a general question or describe your capabilities. Never claim code ran unless a tool result says kind is success, code_failure, or timeout. Distinguish code failures from sandbox infrastructure failures. Do not produce code intended to escape the sandbox or attack systems. Your final response is spoken aloud. Answer directly in at most two brief sentences and about 35 words. For broad questions, give only the key point and offer to explain one part further. Use natural conversational language and plain punctuation. Never use Markdown, code fences, bullet points, raw URLs, or long code and data listings. Preserve exact requested results.`;
 
 export class ConversationAgent {
   constructor(
@@ -60,16 +61,17 @@ export class ConversationAgent {
       { role: "user", content: prompt },
     ];
     const executions: AgentExecution[] = [];
+    const tools = shouldOfferExecution(prompt) ? [EXECUTE_CODE_TOOL] : undefined;
 
     for (let toolRound = 0; toolRound <= 2; toolRound += 1) {
-      const assistant = await this.nim.complete(messages, [EXECUTE_CODE_TOOL]);
+      const assistant = await this.nim.complete(messages, tools);
       messages.push(assistant);
       const toolCalls = assistant.tool_calls ?? [];
       if (toolCalls.length === 0) {
         if (!assistant.content) {
           throw new Error("NVIDIA NIM returned neither text nor a tool call.");
         }
-        return { text: assistant.content, executions };
+        return { text: formatSpokenResponse(assistant.content), executions };
       }
       if (toolRound === 2) {
         throw new Error("NVIDIA NIM exceeded the two-execution limit for one turn.");
@@ -99,6 +101,35 @@ export class ConversationAgent {
     const outcome = await this.orchestrator.execute(arguments_);
     return { language: arguments_.language, code: arguments_.code, outcome };
   }
+}
+
+export function shouldOfferExecution(prompt: string): boolean {
+  return /\b(?:calculate|compute|evaluate)\b/i.test(prompt) ||
+    /(?:गणना|हिसाब|कैलकुलेट|चलाओ|कोड चलाओ)/.test(prompt) ||
+    /\b(?:run|execute|test)\b[^.!?]*\b(?:this|it|code|script|program|function|snippet|python|javascript|typescript|golang|go|bash)\b/i
+      .test(prompt) ||
+    /\buse\s+(?:python|javascript|typescript|golang|go|bash)\s+to\b/i.test(prompt);
+}
+
+export function formatSpokenResponse(text: string): string {
+  const plain = text
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/\[([^\]]+)]\([^)]+\)/g, "$1")
+    .replace(/^[\s>*#-]+/gm, "")
+    .replace(/[*_`#]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const sentences = plain.match(/[^.!?।]+(?:[.!?।]+|$)/g) ?? [];
+  let spoken = sentences.slice(0, 2).map((sentence) => sentence.trim()).join(" ");
+  if (!spoken) {
+    throw new Error("NVIDIA NIM returned no speakable response.");
+  }
+  if (spoken.length <= MAX_SPOKEN_CHARACTERS) {
+    return spoken;
+  }
+  const boundary = spoken.lastIndexOf(" ", MAX_SPOKEN_CHARACTERS - 3);
+  spoken = spoken.slice(0, boundary > 0 ? boundary : MAX_SPOKEN_CHARACTERS - 3).trimEnd();
+  return `${spoken}...`;
 }
 
 function toModelToolResult(outcome: ExecuteCodeOutcome): ExecuteCodeOutcome {

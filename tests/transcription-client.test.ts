@@ -1,0 +1,58 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { TranscriptionClient } from "../src/transcription/client.ts";
+
+test("sends WAV audio with session and Discord user headers", async () => {
+  let requestUrl = "";
+  let requestInit: RequestInit | undefined;
+  const client = new TranscriptionClient({
+    baseUrl: "http://ai-runtime.test/",
+    fetch: async (input, init) => {
+      requestUrl = String(input);
+      requestInit = init;
+      return Response.json({
+        text: "Mac calculate six times seven",
+        language: "en",
+        confidence: 0.94,
+        durationMs: 1_200,
+      });
+    },
+  });
+
+  const result = await client.transcribe({
+    wav: Buffer.from("wav"),
+    sessionId: "session-1",
+    userId: "user-1",
+  });
+  assert.equal(requestUrl, "http://ai-runtime.test/v1/transcriptions");
+  const headers = new Headers(requestInit?.headers);
+  assert.equal(headers.get("Content-Type"), "audio/wav");
+  assert.equal(headers.get("X-Session-ID"), "session-1");
+  assert.equal(headers.get("X-Discord-User-ID"), "user-1");
+  assert.equal(result.confidence, 0.94);
+});
+
+test("rejects malformed transcription responses", async () => {
+  const client = new TranscriptionClient({
+    fetch: async () => Response.json({ text: "missing fields" }),
+  });
+  await assert.rejects(
+    () => client.transcribe({ wav: Buffer.from("wav"), sessionId: "s", userId: "u" }),
+    /invalid response/,
+  );
+});
+
+test("reports a ready transcription runtime", async () => {
+  const client = new TranscriptionClient({
+    fetch: async () => Response.json({
+      status: "ready",
+      model: "openai/whisper-small.en",
+      gpu: "AMD Radeon RX 9070 XT",
+    }),
+  });
+  assert.deepEqual(await client.health(), {
+    ok: true,
+    model: "openai/whisper-small.en",
+    gpu: "AMD Radeon RX 9070 XT",
+  });
+});

@@ -26,7 +26,7 @@ export type NvidiaNimClientOptions = {
 };
 
 const DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1";
-const DEFAULT_MODEL = "google/gemma-4-31b-it";
+const DEFAULT_MODEL = "meta/llama-3.1-8b-instruct";
 
 export class NvidiaNimClient {
   readonly #apiKey: string;
@@ -55,11 +55,11 @@ export class NvidiaNimClient {
       body: JSON.stringify({
         model: this.#model,
         messages,
-        max_tokens: 16_384,
-        temperature: 1,
-        top_p: 0.95,
+        max_tokens: 512,
+        temperature: 0.2,
+        top_p: 0.7,
         stream: false,
-        chat_template_kwargs: { enable_thinking: true },
+        chat_template_kwargs: { enable_thinking: false },
         ...(tools ? { tools, tool_choice: "auto" } : {}),
       }),
     });
@@ -81,7 +81,7 @@ export class NvidiaNimClient {
 }
 
 function parseAssistantMessage(value: Record<string, unknown>): ChatMessage & { role: "assistant" } {
-  const content = value.content;
+  const content = value.content ?? null;
   if (content !== null && typeof content !== "string") {
     throw new Error("NVIDIA NIM returned invalid assistant content.");
   }

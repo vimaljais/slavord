@@ -1,0 +1,7 @@
+fastapi>=0.116,<1
+kokoro>=0.9.4,<1
+numpy==1.26.4
+python-multipart>=0.0.20,<1
+soundfile>=0.13,<1
+transformers>=4.53,<5
+uvicorn[standard]>=0.35,<1
