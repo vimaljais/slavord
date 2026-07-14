@@ -26,3 +26,14 @@ test("clears all follow-up leases when a guild voice session ends", () => {
   assert.equal(tracker.isActive("guild", "two"), false);
   assert.equal(tracker.isActive("other", "one"), true);
 });
+
+test("clears only the selected user's follow-up lease", () => {
+  const tracker = new VoiceFollowUpTracker(30_000);
+  tracker.activate("guild", "one");
+  tracker.activate("guild", "two");
+
+  tracker.clear("guild", "one");
+
+  assert.equal(tracker.isActive("guild", "one"), false);
+  assert.equal(tracker.isActive("guild", "two"), true);
+});

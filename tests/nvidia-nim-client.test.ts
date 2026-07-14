@@ -11,7 +11,7 @@ test("calls the hosted NVIDIA NIM OpenAI-compatible endpoint", async () => {
       requestedUrl = String(input);
       requestedInit = init;
       return Response.json({
-        choices: [{ message: { role: "assistant", content: "Hello." } }],
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "Hello." } }],
       });
     },
   });
@@ -23,13 +23,14 @@ test("calls the hosted NVIDIA NIM OpenAI-compatible endpoint", async () => {
   assert.deepEqual(await client.complete([{ role: "user", content: "Hello" }], tools), {
     role: "assistant",
     content: "Hello.",
+    finishReason: "stop",
   });
   assert.equal(requestedUrl, "https://integrate.api.nvidia.com/v1/chat/completions");
   assert.equal(new Headers(requestedInit?.headers).get("Authorization"), "Bearer test-key");
 
   const body = JSON.parse(String(requestedInit?.body)) as Record<string, unknown>;
   assert.equal(body.model, "meta/llama-3.1-8b-instruct");
-  assert.equal(body.max_tokens, 512);
+  assert.equal(body.max_tokens, 768);
   assert.equal(body.temperature, 0.2);
   assert.equal(body.top_p, 0.7);
   assert.equal(body.stream, false);

@@ -1,0 +1,160 @@
+name: slavord
+
+services:
+  ai-runtime:
+    image: slavord-ai-runtime:rocm-7.2.4
+    build:
+      context: .
+      dockerfile: apps/ai-runtime/Dockerfile.gpu-smoke
+      target: ai-runtime
+    devices:
+      - /dev/dxg:/dev/dxg
+    volumes:
+      - type: bind
+        source: /usr/lib/wsl/lib/libdxcore.so
+        target: /usr/lib/libdxcore.so
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/rocm-7.2.4
+        target: /opt/rocm-7.2.4
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HF_CACHE_PATH:-${HOME}/.cache/huggingface}
+        target: /models/huggingface
+        bind:
+          create_host_path: false
+    environment:
+      HSA_ENABLE_DXG_DETECTION: "1"
+      HF_HOME: /models/huggingface
+      HOME: /tmp
+      WHISPER_MODEL: ${WHISPER_MODEL:-openai/whisper-large-v3-turbo}
+      WAKE_WORD_MODEL: ${WAKE_WORD_MODEL:-openai/whisper-large-v3-turbo}
+      WAKE_WORD_DEVICE: ${WAKE_WORD_DEVICE:-gpu}
+      KOKORO_MODEL: ${KOKORO_MODEL:-hexgrad/Kokoro-82M}
+      KOKORO_ENGLISH_VOICE: ${KOKORO_ENGLISH_VOICE:-af_heart}
+      KOKORO_HINDI_VOICE: ${KOKORO_HINDI_VOICE:-hf_alpha}
+      KOKORO_SPEED: ${KOKORO_SPEED:-1.05}
+      VOICE_VAD_RMS_THRESHOLD: ${VOICE_VAD_RMS_THRESHOLD:-0.003}
+      VOICE_VAD_MIN_SPEECH_MS: ${VOICE_VAD_MIN_SPEECH_MS:-120}
+      WAKE_WORD_MIN_CONFIDENCE: ${WAKE_WORD_MIN_CONFIDENCE:-0.15}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    networks:
+      - backend
+      - public
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, urllib.request; response=json.load(urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=5)); assert response['status'] == 'ready'"
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 10m
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777,exec
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+
+  discord-register:
+    image: slavord-bot:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["npm", "run", "discord:register"]
+    env_file:
+      - .env
+    networks:
+      - backend
+      - public
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /app/.runtime:size=1m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  bot:
+    image: slavord-bot:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      AI_RUNTIME_BASE_URL: http://ai-runtime:8100
+      TTS_BASE_URL: http://ai-runtime:8100
+      ORCHESTRATOR_BASE_URL: ${ORCHESTRATOR_DOCKER_BASE_URL:-http://host.docker.internal:8090}
+      VOICE_MIN_UTTERANCE_MS: ${VOICE_MIN_UTTERANCE_MS:-2000}
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    depends_on:
+      ai-runtime:
+        condition: service_healthy
+      discord-register:
+        condition: service_completed_successfully
+    networks:
+      - backend
+      - public
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+      - /app/.runtime:size=1m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+
+  gpu-smoke:
+    profiles: [gpu-smoke]
+    image: slavord-gpu-smoke:rocm-7.2.4
+    build:
+      context: .
+      dockerfile: apps/ai-runtime/Dockerfile.gpu-smoke
+      target: gpu-smoke
+    devices:
+      - /dev/dxg:/dev/dxg
+    volumes:
+      - type: bind
+        source: /usr/lib/wsl/lib/libdxcore.so
+        target: /usr/lib/libdxcore.so
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/rocm-7.2.4
+        target: /opt/rocm-7.2.4
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      HSA_ENABLE_DXG_DETECTION: "1"
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+networks:
+  backend:
+    internal: true
+  public:

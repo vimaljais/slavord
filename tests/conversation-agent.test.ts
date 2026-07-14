@@ -27,6 +27,21 @@ test("answers directly without executing code", async () => {
   assert.equal(offeredTools, undefined);
 });
 
+test("does not speak a provider response truncated at its token limit", async () => {
+  const agent = new ConversationAgent(
+    {
+      complete: async () => ({
+        role: "assistant",
+        content: "This answer ends in the middle of",
+        finishReason: "length",
+      }),
+    },
+    { execute: async () => { throw new Error("must not execute"); } },
+  );
+
+  await assert.rejects(() => agent.run("Explain something"), /truncated.*token limit/i);
+});
+
 test("grounds voice response language and uses a relaxed style", async () => {
   let systemMessage = "";
   const agent = new ConversationAgent(
@@ -169,18 +184,20 @@ test("rejects malformed tool arguments before sandbox execution", async () => {
   await assert.rejects(() => agent.run("Run something"), /malformed execute_code arguments/);
 });
 
-test("keeps spoken responses short and strips non-speech formatting", () => {
-  const longThirdSentence = "This third sentence must never be spoken because the answer is already complete.";
+test("keeps spoken responses complete and strips non-speech formatting", () => {
+  const thirdSentence = "This third sentence completes the explanation.";
   assert.equal(
-    formatSpokenResponse(`**Paris** is the capital. It's in northern France. ${longThirdSentence}`),
-    "Paris is the capital. It's in northern France.",
+    formatSpokenResponse(`**Paris** is the capital. It's in northern France. ${thirdSentence}`),
+    `Paris is the capital. It's in northern France. ${thirdSentence}`,
   );
-  const capped = formatSpokenResponse(`Here is the answer: ${"detail ".repeat(80)}`);
-  assert.ok(capped.length <= 260);
-  assert.match(capped, /\.\.\.$/);
+  const completeSentence = `Here is the answer: ${"detail ".repeat(70).trim()}.`;
+  const omittedSentence = `This sentence should not be partially spoken: ${"extra ".repeat(30).trim()}.`;
+  const capped = formatSpokenResponse(`${completeSentence} ${omittedSentence}`);
+  assert.equal(capped, completeSentence);
+  assert.doesNotMatch(capped, /\.\.\.$/);
   assert.equal(
     formatSpokenResponse("पहला वाक्य। दूसरा वाक्य। तीसरा वाक्य नहीं बोलना चाहिए।"),
-    "पहला वाक्य। दूसरा वाक्य।",
+    "पहला वाक्य। दूसरा वाक्य। तीसरा वाक्य नहीं बोलना चाहिए।",
   );
 });
 
@@ -255,6 +272,84 @@ test("searches Tavily and grounds the final response in web evidence", async () 
     function: { name: "web_search" },
   });
   assert.equal(toolChoices[1], "auto");
+});
+
+test("keeps direct web lookups to two complete sentences without splitting prices", async () => {
+  let completion = 0;
+  const agent = new ConversationAgent(
+    {
+      complete: async () => {
+        completion += 1;
+        return completion === 1
+          ? {
+              role: "assistant",
+              content: null,
+              tool_calls: [{
+                id: "search-1",
+                type: "function",
+                function: {
+                  name: "web_search",
+                  arguments: JSON.stringify({ query: "latest NVIDIA stock price", topic: "general" }),
+                },
+              }],
+            }
+          : {
+              role: "assistant",
+              content: "NVIDIA is trading at $165.23. The quote is from Nasdaq on July 14. NVIDIA designs graphics processors and AI chips.",
+            };
+      },
+    },
+    { execute: async () => { throw new Error("must not execute"); } },
+    { search: async (input) => ({ query: input.query, results: [] }) },
+  );
+
+  const result = await agent.run("What is the latest price of NVIDIA stock?");
+
+  assert.equal(result.text, "NVIDIA is trading at $165.23. The quote is from Nasdaq on July 14.");
+});
+
+test("replaces a post-search announcement with an answer without searching twice", async () => {
+  let completion = 0;
+  let searches = 0;
+  const offeredToolNames: string[][] = [];
+  const agent = new ConversationAgent(
+    {
+      complete: async (_messages, tools) => {
+        offeredToolNames.push((tools ?? []).map((tool) => tool.function.name));
+        completion += 1;
+        if (completion === 1) {
+          return {
+            role: "assistant",
+            content: null,
+            tool_calls: [{
+              id: "search-1",
+              type: "function",
+              function: {
+                name: "web_search",
+                arguments: JSON.stringify({ query: "latest AI news", topic: "news" }),
+              },
+            }],
+          };
+        }
+        return completion === 2
+          ? { role: "assistant", content: "I will do a web search." }
+          : { role: "assistant", content: "Reuters reports that the new model launched today." };
+      },
+    },
+    { execute: async () => { throw new Error("must not execute"); } },
+    {
+      search: async (input) => {
+        searches += 1;
+        return { query: input.query, answer: "A new model launched.", results: [] };
+      },
+    },
+  );
+
+  const result = await agent.run("What is the latest AI news?");
+
+  assert.equal(result.text, "Reuters reports that the new model launched today.");
+  assert.equal(searches, 1);
+  assert.deepEqual(offeredToolNames, [["web_search"], ["web_search"], []]);
 });
 
 test("rejects a current answer that bypasses web search", async () => {

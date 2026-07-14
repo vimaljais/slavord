@@ -1,0 +1,44 @@
+FROM ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90 AS rocm-python
+
+ARG PYTORCH_WHEEL=https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1.lw.gitff65f5bc-cp312-cp312-linux_x86_64.whl
+ARG TRITON_WHEEL=https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.1/triton-3.5.1%2Brocm7.2.1.gita272dfa8-cp312-cp312-linux_x86_64.whl
+ARG SPACY_EN_WHEEL=https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    HSA_ENABLE_DXG_DETECTION=1 \
+    LD_LIBRARY_PATH=/opt/rocm/lib \
+    PATH=/opt/venv/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates espeak-ng libdrm-amdgpu1 libdrm2 libelf1 libgomp1 libnuma1 libsndfile1 python3.12 python3.12-venv \
+    && python3.12 -m venv /opt/venv \
+    && mkdir -p /opt/rocm-7.2.4 \
+    && ln -s rocm-7.2.4 /opt/rocm \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    /opt/venv/bin/pip install numpy==1.26.4 "$TRITON_WHEEL" "$PYTORCH_WHEEL" \
+    && useradd --create-home --uid 10001 runtime
+
+WORKDIR /app
+
+FROM rocm-python AS gpu-smoke
+COPY --chown=runtime:runtime apps/ai-runtime/gpu_smoke.py ./gpu_smoke.py
+
+USER runtime
+ENTRYPOINT ["python", "gpu_smoke.py"]
+
+FROM rocm-python AS ai-runtime
+
+COPY apps/ai-runtime/requirements.txt ./requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    /opt/venv/bin/pip install --requirement requirements.txt "$SPACY_EN_WHEEL" \
+    && /opt/venv/bin/pip check
+
+COPY --chown=runtime:runtime apps/ai-runtime/app ./app
+
+USER runtime
+EXPOSE 8100
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8100"]

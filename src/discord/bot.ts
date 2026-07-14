@@ -32,8 +32,10 @@ import {
 import { MagpieTtsClient } from "../tts/magpie-client.ts";
 import {
   extractVoiceActivation,
+  isEndFollowUpCommand,
   isPlausibleTranscript,
   isStopSpeakingCommand,
+  isUtteranceLongEnough,
 } from "../voice/activation.ts";
 import { DiscordVoiceConnector, type CapturedUtterance } from "../voice/discord-voice-connector.ts";
 import { VoiceFollowUpTracker } from "../voice/follow-up.ts";
@@ -73,7 +75,7 @@ const transcription = new TranscriptionClient({
 const tts: SpeechSynthesizer = createSpeechSynthesizer();
 const log = new Logger("discord-bot");
 const voiceMinConfidence = optionalNumberInRange("VOICE_MIN_CONFIDENCE", 0, 1) ?? 0.35;
-const voiceMinUtteranceMs = optionalPositiveInteger("VOICE_MIN_UTTERANCE_MS") ?? 600;
+const voiceMinUtteranceMs = optionalPositiveInteger("VOICE_MIN_UTTERANCE_MS") ?? 2_000;
 const voiceFollowUpMs = optionalPositiveInteger("VOICE_FOLLOW_UP_MS") ?? 30_000;
 const memoryMaxTurns = optionalPositiveInteger("MEMORY_MAX_TURNS");
 const memoryMaxCharacters = optionalPositiveInteger("MEMORY_MAX_CHARACTERS");
@@ -188,7 +190,7 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     });
     return;
   }
-  if (utterance.durationMs < voiceMinUtteranceMs) {
+  if (!isUtteranceLongEnough(utterance.durationMs, voiceMinUtteranceMs)) {
     log.info("activation_rejected", {
       guildId: utterance.guildId,
       userId: utterance.userId,
@@ -270,6 +272,15 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
       durationMs: utterance.durationMs,
       textLength: transcript.text.length,
     });
+    return;
+  }
+
+  if (followUpActive &&
+      transcript.confidence >= voiceMinConfidence &&
+      isEndFollowUpCommand(transcript.text)) {
+    voiceFollowUps.clear(utterance.guildId, utterance.userId);
+    voiceSessions.stopSpeaking(utterance.guildId);
+    log.info("voice_follow_up_ended", { guildId: utterance.guildId, userId: utterance.userId });
     return;
   }
 

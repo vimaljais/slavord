@@ -9,6 +9,11 @@
     "check": "tsc --noEmit",
     "cli": "tsx src/cli.ts",
     "discord:register": "tsx src/discord/register-commands.ts",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs --follow ai-runtime bot",
+    "docker:status": "docker compose ps --all",
+    "docker:up": "docker compose up --build --detach --wait",
+    "gpu:smoke": "docker compose --profile gpu-smoke run --build --rm gpu-smoke",
     "test": "tsx --test tests/**/*.test.ts"
   },
   "engines": {

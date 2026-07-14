@@ -96,8 +96,9 @@ diverging implementations.
 
 Use one Compose file with mutually exclusive AI profiles:
 
-- `wsl-rocm`: current machine, passes `/dev/dxg` and installs the pinned
-  WSL-compatible ROCm PyTorch build.
+- `wsl-rocm`: current machine, passes `/dev/dxg`, installs the pinned
+  WSL-compatible ROCm PyTorch build, and mounts the matching host ROCm
+  userspace read-only.
 - `linux-rocm`: native Linux, passes `/dev/kfd` and `/dev/dri`, plus the
   `video` and `render` groups.
 - `cpu`: development and CI fallback with CPU Whisper. It is not the normal
@@ -146,16 +147,19 @@ Add `apps/ai-runtime/Dockerfile` with named targets rather than separate files:
 - `base`: pinned Python 3.12 slim, system audio libraries, application
   dependencies, and non-root runtime user.
 - `cpu`: pinned CPU PyTorch wheels.
-- `wsl-rocm`: the exact tested ROCm 7.2.1 PyTorch wheel/index and DXG runtime
-  libraries.
+- `wsl-rocm`: the exact tested ROCm 7.2.1 PyTorch wheel/index with the host's
+  matching ROCm 7.2.4 userspace and WSL DXCore bridge mounted read-only.
 - `linux-rocm`: a pinned minimal ROCm runtime version, not
   `rocm/pytorch:latest`.
 
-Before implementation, identify a redistributable package source for the
-currently working WSL PyTorch build. Do not copy packages from
-`/home/mini/projects/job-ops/gpu/.venv` into the image. If the exact wheel is
-not publicly reproducible, build and checksum it once in an internal wheel
-repository or keep `ai-runtime` host-native until that prerequisite is solved.
+AMD publishes the currently working PyTorch and Triton wheels under its pinned
+ROCm 7.2.1 manylinux repository. Install those URLs directly with a BuildKit pip
+cache; do not copy packages from `/home/mini/projects/job-ops/gpu/.venv` into
+the image. The validated WSL smoke image is 4.21 GiB. Mounting
+`/opt/rocm-7.2.4` from WSL read-only avoids roughly 10 GiB of duplicate MIOpen,
+RCCL, hipBLASLt, and solver libraries that this PyTorch wheel links eagerly.
+The host and image versions are therefore an explicit compatibility contract,
+not independently upgradable components.
 
 Use BuildKit cache mounts for pip and Hugging Face downloads. Do not bake model
 weights into the normal image: mount `model-cache` at `/models/huggingface` and

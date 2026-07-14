@@ -22,11 +22,12 @@ from pydantic import BaseModel, Field
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
 MODEL_ID = os.getenv("WHISPER_MODEL", "openai/whisper-large-v3-turbo")
-WAKE_WORD_MODEL_ID = os.getenv("WAKE_WORD_MODEL", "openai/whisper-tiny")
+WAKE_WORD_MODEL_ID = os.getenv("WAKE_WORD_MODEL", MODEL_ID)
+WAKE_WORD_DEVICE = os.getenv("WAKE_WORD_DEVICE", "gpu").lower()
 MAX_AUDIO_BYTES = int(os.getenv("MAX_AUDIO_BYTES", str(2 * 1024 * 1024)))
 VOICE_VAD_RMS_THRESHOLD = float(os.getenv("VOICE_VAD_RMS_THRESHOLD", "0.003"))
 VOICE_VAD_MIN_SPEECH_MS = int(os.getenv("VOICE_VAD_MIN_SPEECH_MS", "120"))
-WAKE_WORD_MIN_CONFIDENCE = float(os.getenv("WAKE_WORD_MIN_CONFIDENCE", "0.20"))
+WAKE_WORD_MIN_CONFIDENCE = float(os.getenv("WAKE_WORD_MIN_CONFIDENCE", "0.15"))
 KOKORO_MODEL = os.getenv("KOKORO_MODEL", "hexgrad/Kokoro-82M")
 KOKORO_ENGLISH_VOICE = os.getenv("KOKORO_ENGLISH_VOICE", "af_heart")
 KOKORO_HINDI_VOICE = os.getenv("KOKORO_HINDI_VOICE", "hf_alpha")
@@ -46,6 +47,8 @@ class Runtime:
     processor: AutoProcessor
     wake_model: AutoModelForSpeechSeq2Seq
     wake_processor: AutoProcessor
+    wake_device: torch.device
+    wake_dtype: torch.dtype
     tts_pipelines: dict[str, KPipeline]
     device: torch.device
     dtype: torch.dtype
@@ -88,6 +91,8 @@ async def lifespan(_: FastAPI):
         )
     device = torch.device("cuda:0")
     dtype = torch.float16
+    if WAKE_WORD_DEVICE not in {"cpu", "gpu"}:
+        raise RuntimeError("WAKE_WORD_DEVICE must be either 'cpu' or 'gpu'.")
     log("model_loading", model=MODEL_ID, device=torch.cuda.get_device_name(0))
     processor = AutoProcessor.from_pretrained(MODEL_ID)
     model = AutoModelForSpeechSeq2Seq.from_pretrained(
@@ -97,15 +102,22 @@ async def lifespan(_: FastAPI):
         use_safetensors=True,
     ).to(device)
     model.eval()
-    log("wake_model_loading", model=WAKE_WORD_MODEL_ID, device="cpu")
-    wake_processor = AutoProcessor.from_pretrained(WAKE_WORD_MODEL_ID)
-    wake_model = AutoModelForSpeechSeq2Seq.from_pretrained(
-        WAKE_WORD_MODEL_ID,
-        dtype=torch.float32,
-        low_cpu_mem_usage=True,
-        use_safetensors=True,
-    ).to("cpu")
-    wake_model.eval()
+    wake_device = device if WAKE_WORD_DEVICE == "gpu" else torch.device("cpu")
+    wake_dtype = dtype if WAKE_WORD_DEVICE == "gpu" else torch.float32
+    if WAKE_WORD_MODEL_ID == MODEL_ID and wake_device == device:
+        wake_processor = processor
+        wake_model = model
+        log("wake_model_reused", model=WAKE_WORD_MODEL_ID, device=torch.cuda.get_device_name(0))
+    else:
+        log("wake_model_loading", model=WAKE_WORD_MODEL_ID, device=WAKE_WORD_DEVICE)
+        wake_processor = AutoProcessor.from_pretrained(WAKE_WORD_MODEL_ID)
+        wake_model = AutoModelForSpeechSeq2Seq.from_pretrained(
+            WAKE_WORD_MODEL_ID,
+            dtype=wake_dtype,
+            low_cpu_mem_usage=True,
+            use_safetensors=True,
+        ).to(wake_device)
+        wake_model.eval()
     log("tts_model_loading", model=KOKORO_MODEL, device="cpu", languages=["en", "hi"])
     tts_model = KModel(repo_id=KOKORO_MODEL).to("cpu").eval()
     tts_pipelines = {
@@ -118,8 +130,8 @@ async def lifespan(_: FastAPI):
         dtype=torch.long,
     )
     wake_prompt_ids = torch.as_tensor(
-        wake_processor.get_prompt_ids("Mac, मैक"),
-        device="cpu",
+        wake_processor.get_prompt_ids("Mac, Mack, Mak, Max, Mec, Mek, मैक"),
+        device=wake_device,
         dtype=torch.long,
     )
     runtime = Runtime(
@@ -127,6 +139,8 @@ async def lifespan(_: FastAPI):
         processor=processor,
         wake_model=wake_model,
         wake_processor=wake_processor,
+        wake_device=wake_device,
+        wake_dtype=wake_dtype,
         tts_pipelines=tts_pipelines,
         device=device,
         dtype=dtype,
@@ -211,7 +225,8 @@ async def voice_activation(
     confidence = 0.0
     wake_text = ""
     if speech_detected and x_wake_word_required:
-        async with activation_lock:
+        wake_lock = inference_lock if runtime is not None and runtime.wake_model is runtime.model else activation_lock
+        async with wake_lock:
             wake_text, confidence = await asyncio.to_thread(run_wake_inference, audio)
         wake_word_detected = confidence >= WAKE_WORD_MIN_CONFIDENCE and has_wake_word(wake_text)
     log(
@@ -313,8 +328,8 @@ def run_wake_inference(
     )
     with torch.inference_mode():
         generated = runtime.wake_model.generate(
-            inputs.input_features.to(device="cpu", dtype=torch.float32),
-            attention_mask=inputs.attention_mask.to("cpu"),
+            inputs.input_features.to(device=runtime.wake_device, dtype=runtime.wake_dtype),
+            attention_mask=inputs.attention_mask.to(runtime.wake_device),
             max_new_tokens=32,
             prompt_ids=runtime.wake_prompt_ids,
             task="transcribe",
@@ -334,7 +349,11 @@ def run_wake_inference(
 
 
 def has_wake_word(text: str) -> bool:
-    return re.match(r"^\s*(?:(?:hey\s+)?ma(?:c|ck)\b|मैक(?:\s|[,.:!?।]|$))", text, re.I) is not None
+    return re.match(
+        r"^\s*(?:(?:hey(?:\s|[,.:!?-])+)?(?:ma(?:c|ck|k|x)|me(?:c|ck|k|x))\b|मैक(?:\s|[,.:!?।]|$))",
+        text,
+        re.I,
+    ) is not None
 
 
 def run_inference(audio: np.ndarray[Any, np.dtype[np.float32]]) -> tuple[str, float, str]:

@@ -27,6 +27,10 @@ export class VoiceFollowUpTracker {
     this.#expiresAt.set(followUpKey(guildId, userId), this.now() + this.durationMs);
   }
 
+  clear(guildId: string, userId: string): void {
+    this.#expiresAt.delete(followUpKey(guildId, userId));
+  }
+
   clearGuild(guildId: string): void {
     const prefix = `${guildId}:`;
     for (const key of this.#expiresAt.keys()) {

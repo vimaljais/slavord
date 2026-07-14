@@ -23,6 +23,10 @@ export type ChatToolChoice = "auto" | {
   function: { name: string };
 };
 
+export type AssistantCompletion = Extract<ChatMessage, { role: "assistant" }> & {
+  finishReason?: string;
+};
+
 export type NvidiaNimClientOptions = {
   apiKey: string;
   model?: string;
@@ -53,7 +57,7 @@ export class NvidiaNimClient {
     messages: ChatMessage[],
     tools?: ChatTool[],
     toolChoice: ChatToolChoice = "auto",
-  ): Promise<ChatMessage & { role: "assistant" }> {
+  ): Promise<AssistantCompletion> {
     const response = await this.#fetch(`${this.#baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
@@ -64,7 +68,7 @@ export class NvidiaNimClient {
       body: JSON.stringify({
         model: this.#model,
         messages,
-        max_tokens: 512,
+        max_tokens: 768,
         temperature: 0.2,
         top_p: 0.7,
         stream: false,
@@ -85,11 +89,17 @@ export class NvidiaNimClient {
     if (!isRecord(choice) || !isRecord(choice.message)) {
       throw new Error("NVIDIA NIM returned no assistant message.");
     }
-    return parseAssistantMessage(choice.message);
+    const finishReason = typeof choice.finish_reason === "string"
+      ? choice.finish_reason
+      : undefined;
+    return {
+      ...parseAssistantMessage(choice.message),
+      ...(finishReason === undefined ? {} : { finishReason }),
+    };
   }
 }
 
-function parseAssistantMessage(value: Record<string, unknown>): ChatMessage & { role: "assistant" } {
+function parseAssistantMessage(value: Record<string, unknown>): AssistantCompletion {
   const content = value.content ?? null;
   if (content !== null && typeof content !== "string") {
     throw new Error("NVIDIA NIM returned invalid assistant content.");

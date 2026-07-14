@@ -7,6 +7,38 @@ Initial development follows [discord-voice-agent-plan.md](discord-voice-agent-pl
 - Node.js 22.6 or newer
 - The sibling `sandbox-orchestrator` repository and its runner images
 
+## Docker startup
+
+The default Compose stack runs the Discord bot and the complete FastAPI AI
+runtime, including Whisper and Kokoro. It also registers Discord commands before
+the bot starts. Configure `.env`, install ROCm 7.2.4 and ROCDXG 1.2.0 in WSL,
+then start everything with:
+
+```bash
+docker compose up --build -d --wait
+```
+
+Successful startup reports `ai-runtime` as healthy, `discord-register` as
+exited with code 0, and `bot` as running. View state and logs with:
+
+```bash
+npm run docker:status
+npm run docker:logs
+```
+
+Stop containers without deleting the host model cache:
+
+```bash
+npm run docker:down
+```
+
+The stack mounts `${HF_CACHE_PATH:-$HOME/.cache/huggingface}` into the AI
+container, so existing Whisper and Kokoro downloads are reused. No service port
+is published to Windows; the bot reaches `http://ai-runtime:8100` through the
+private Compose network. The sandbox orchestrator remains a host service at
+`http://host.docker.internal:8090` until its Docker host-path translation is
+implemented. Override that endpoint with `ORCHESTRATOR_DOCKER_BASE_URL`.
+
 ## Try the client
 
 The CLI reads `ORCHESTRATOR_BASE_URL`, `ORCHESTRATOR_API_TOKEN`, and `MAX_CODE_BYTES` from the environment.
@@ -69,13 +101,30 @@ Run the classification tests without a live orchestrator:
 npm test
 ```
 
-While listening is enabled, the bot subscribes separately to each speaker, ends an utterance after 600 ms of silence, rejects clips shorter than 250 ms, limits clips to 30 seconds, and converts Discord's 48 kHz stereo audio to 16 kHz mono WAV. The AI runtime first applies frame-based energy VAD on CPU. Speech outside a follow-up window then goes through multilingual `openai/whisper-tiny` on CPU to detect “Mac” or “मैक”; only accepted audio reaches the large GPU Whisper model. Audio is discarded after processing.
+While listening is enabled, the bot subscribes separately to each speaker, ends an utterance after 600 ms of silence, rejects clips of two seconds or less before AI processing, limits clips to 30 seconds, and converts Discord's 48 kHz stereo audio to 16 kHz mono WAV. Longer clips first pass frame-based energy VAD on CPU. Speech outside a follow-up window then uses the already-loaded GPU Whisper model to detect “Mac” or “मैक”; accepted audio continues to full transcription. Audio is discarded after processing.
 
 ## Speech-to-text runtime
 
 The local FastAPI service loads multilingual `openai/whisper-large-v3-turbo` on the ROCm GPU and accepts 16 kHz mono WAV at `POST /v1/transcriptions`. It automatically detects English or Hindi and returns `language: "en"` or `language: "hi"`. On this WSL machine, the runtime enables `HSA_ENABLE_DXG_DETECTION=1` so PyTorch can see the RX 9070 XT.
 
 The environment currently reuses the verified ROCm PyTorch installation at `/home/mini/projects/job-ops/gpu/.venv` through a local `.pth` file, while keeping FastAPI and Transformers dependencies isolated under `apps/ai-runtime/.venv`.
+
+Verify that the Windows GPU is visible through WSL and inside Docker before
+building the full AI runtime image:
+
+```bash
+npm run gpu:smoke
+```
+
+The first run downloads AMD's pinned ROCm 7.2.1 PyTorch wheel and builds a local
+smoke image. A successful result names the GPU and reports
+`"computationResult": 2048.0`. The container receives only `/dev/dxg`, runs
+without network access or Linux capabilities, and fails instead of silently
+falling back to CPU. It mounts the host's `/opt/rocm-7.2.4` userspace and WSL
+`libdxcore.so` read-only, avoiding roughly 10 GB of duplicate ROCm math libraries
+inside the image. Install the matching ROCm 7.2.4 and ROCDXG 1.2.0 host runtime
+before running the check. This profile is specific to AMD ROCm on WSL; native
+Linux uses `/dev/kfd` and `/dev/dri` instead.
 
 ```bash
 npm run ai-runtime
@@ -84,7 +133,7 @@ npm run bot
 
 Join a Discord voice channel and run `/join`. Listening starts immediately. In English, say “Mac, calculate six times seven.” In Hindi, say “मैक, आसमान नीला क्यों है?” Mac answers in the same language and speaks in the voice channel. Voice turns do not post transcripts or responses in the text channel. `/ask` remains text-based.
 
-After Mac completes a response, the same speaker has a 30-second follow-up window and can continue without repeating the wake name. Other speakers still need “Mac” or “मैक”. `/stop`, `/leave`, `/forget`, and expiry close the follow-up window. Configure its duration with `VOICE_FOLLOW_UP_MS`.
+After Mac completes a response, the same speaker has a 30-second follow-up window and can continue without repeating the wake name. Other speakers still need “Mac” or “मैक”. Say “stop Mac”, “Mac, stop listening”, or “Mac, go to sleep” to close your follow-up window immediately; the next request must use the wake name. `/stop`, `/leave`, `/forget`, and expiry also close the follow-up window. Configure its duration with `VOICE_FOLLOW_UP_MS`.
 
 Kokoro chooses its phonemizer from the generated response script: Latin-script responses use the English voice and Devanagari responses use the Hindi voice. Whisper's detected language is logged for diagnostics but cannot route English text through Hindi pronunciation when detection is uncertain.
 

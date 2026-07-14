@@ -1,0 +1,9 @@
+.env
+.git
+.runtime
+apps/ai-runtime/.venv
+apps/ai-runtime/voices
+node_modules
+*.log
+__pycache__
+*.pyc
