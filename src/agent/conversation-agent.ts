@@ -76,6 +76,7 @@ export class ConversationAgent {
     prompt: string,
     inputLanguage?: string,
     history: ChatMessage[] = [],
+    signal?: AbortSignal,
   ): Promise<AgentTurnResult> {
     const executionRequested = shouldOfferExecution(prompt);
     const webSearchRequested = shouldOfferWebSearch(prompt);
@@ -98,6 +99,7 @@ export class ConversationAgent {
     let webSearchCompleted = false;
 
     for (let toolRound = 0; toolRound <= 2; toolRound += 1) {
+      signal?.throwIfAborted();
       const toolChoice: ChatToolChoice = webSearchRequested && !webSearchCompleted
         ? { type: "function", function: { name: "web_search" } }
         : "auto";
@@ -105,6 +107,7 @@ export class ConversationAgent {
         messages,
         tools.length > 0 ? tools : undefined,
         toolChoice,
+        signal,
       );
       if (assistant.finishReason === "length") {
         throw new Error("NVIDIA NIM truncated the response at its token limit.");
@@ -123,7 +126,7 @@ export class ConversationAgent {
             role: "user",
             content: "The web search is already complete. Answer my original request now using the tool evidence above. Do not announce or repeat the search action.",
           });
-          const corrected = await this.nim.complete(messages);
+          const corrected = await this.nim.complete(messages, undefined, "auto", signal);
             if (corrected.finishReason === "length" || corrected.tool_calls?.length ||
               !corrected.content ||
               isWebSearchAnnouncement(corrected.content)) {
@@ -143,7 +146,7 @@ export class ConversationAgent {
         throw new Error("Only one tool call may be requested at a time.");
       }
 
-      const result = await this.#callTool(toolCalls[0]!);
+      const result = await this.#callTool(toolCalls[0]!, signal);
       if (toolCalls[0]!.function.name === "web_search") {
         webSearchCompleted = true;
       }
@@ -160,18 +163,21 @@ export class ConversationAgent {
     throw new Error("Agent turn did not finish.");
   }
 
-  async #callTool(toolCall: ToolCall): Promise<{ content: string; execution?: AgentExecution }> {
+  async #callTool(
+    toolCall: ToolCall,
+    signal?: AbortSignal,
+  ): Promise<{ content: string; execution?: AgentExecution }> {
     if (toolCall.function.name === "web_search") {
       if (!this.webSearch) {
         throw new Error("Web search is unavailable because TAVILY_API_KEY is not configured.");
       }
       const arguments_ = parseWebSearchArguments(toolCall.function.arguments);
-      const response = await this.webSearch.search(arguments_);
+      const response = await this.webSearch.search(arguments_, signal);
       return { content: JSON.stringify(response) };
     }
     if (toolCall.function.name === "execute_code") {
       const arguments_ = parseExecuteArguments(toolCall.function.arguments);
-      const outcome = await this.orchestrator.execute(arguments_);
+      const outcome = await this.orchestrator.execute(arguments_, signal);
       const execution = { language: arguments_.language, code: arguments_.code, outcome };
       return { content: JSON.stringify(toModelToolResult(outcome)), execution };
     }

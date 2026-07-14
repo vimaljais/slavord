@@ -40,3 +40,18 @@ test("selects speech language from the response script", () => {
   assert.equal(selectSpeechLanguage("The answer is forty two.", "en"), "en");
   assert.equal(selectSpeechLanguage("गलत भाषा", "en"), "en");
 });
+
+test("aborts speech synthesis when the caller cancels", async () => {
+  const controller = new AbortController();
+  const client = new TextToSpeechClient({
+    baseUrl: "http://tts.test",
+    fetch: async (_input, init) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    }),
+  });
+  const pending = client.synthesize("Hello", "en", controller.signal);
+
+  controller.abort();
+
+  await assert.rejects(pending, /aborted/i);
+});

@@ -12,7 +12,11 @@ export type SpeechLanguage = "en" | "hi";
 
 export type SpeechSynthesizer = {
   readonly provider: string;
-  synthesizeDiscordPcm(text: string, language: SpeechLanguage): Promise<AsyncIterable<Buffer>>;
+  synthesizeDiscordPcm(
+    text: string,
+    language: SpeechLanguage,
+    signal?: AbortSignal,
+  ): Promise<AsyncIterable<Buffer>>;
 };
 
 export function selectSpeechLanguage(text: string, inputLanguage?: string): SpeechLanguage {
@@ -40,7 +44,11 @@ export class TextToSpeechClient {
     this.#timeoutMs = options.timeoutMs ?? 60_000;
   }
 
-  async synthesize(text: string, language?: "en" | "hi"): Promise<Buffer> {
+  async synthesize(
+    text: string,
+    language?: "en" | "hi",
+    signal?: AbortSignal,
+  ): Promise<Buffer> {
     if (!text.trim()) {
       throw new Error("Speech text must not be empty.");
     }
@@ -51,7 +59,7 @@ export class TextToSpeechClient {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ text, ...(language ? { language } : {}) }),
-      signal: AbortSignal.timeout(this.#timeoutMs),
+      signal: requestSignal(signal, this.#timeoutMs),
     });
     if (!response.ok) {
       throw new Error(`Speech synthesis failed with HTTP ${response.status}.`);
@@ -66,10 +74,16 @@ export class TextToSpeechClient {
   async synthesizeDiscordPcm(
     text: string,
     language: SpeechLanguage,
+    signal?: AbortSignal,
   ): Promise<AsyncIterable<Buffer>> {
-    const pcm = wavPcm16MonoToPcm48Stereo(await this.synthesize(text, language));
+    const pcm = wavPcm16MonoToPcm48Stereo(await this.synthesize(text, language, signal));
     return (async function* () {
       yield pcm;
     })();
   }
+}
+
+function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }

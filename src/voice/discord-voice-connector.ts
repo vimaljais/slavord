@@ -174,6 +174,10 @@ export class DiscordVoiceConnector implements VoiceConnector<VoiceBasedChannel> 
         wavBytes: wav.length,
       });
       void this.onUtterance({ guildId, userId, wav, durationMs }).catch((error) => {
+        if (error instanceof DOMException && error.name === "AbortError") {
+          this.#log.info("utterance_pipeline_cancelled", { guildId, userId });
+          return;
+        }
         this.#log.error("utterance_pipeline_failed", error, { guildId, userId });
       });
     };

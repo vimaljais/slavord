@@ -59,6 +59,7 @@ export class TranscriptionClient {
     wav: Buffer;
     sessionId: string;
     userId: string;
+    signal?: AbortSignal;
   }): Promise<TranscriptionResult> {
     const response = await this.#fetch(`${this.#baseUrl}/v1/transcriptions`, {
       method: "POST",
@@ -68,7 +69,7 @@ export class TranscriptionClient {
         "X-Discord-User-ID": input.userId,
       },
       body: new Uint8Array(input.wav),
-      signal: AbortSignal.timeout(this.#timeoutMs),
+      signal: requestSignal(input.signal, this.#timeoutMs),
     });
     if (!response.ok) {
       throw new Error(`Transcription request failed with HTTP ${response.status}.`);
@@ -81,6 +82,7 @@ export class TranscriptionClient {
     sessionId: string;
     userId: string;
     requireWakeWord: boolean;
+    signal?: AbortSignal;
   }): Promise<VoiceActivationResult> {
     const response = await this.#fetch(`${this.#baseUrl}/v1/voice-activation`, {
       method: "POST",
@@ -91,13 +93,18 @@ export class TranscriptionClient {
         "X-Wake-Word-Required": String(input.requireWakeWord),
       },
       body: new Uint8Array(input.wav),
-      signal: AbortSignal.timeout(this.#timeoutMs),
+      signal: requestSignal(input.signal, this.#timeoutMs),
     });
     if (!response.ok) {
       throw new Error(`Voice activation request failed with HTTP ${response.status}.`);
     }
     return parseVoiceActivation(await response.json());
   }
+}
+
+function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 function parseTranscription(value: unknown): TranscriptionResult {

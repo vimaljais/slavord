@@ -36,7 +36,11 @@ export class TavilySearchClient {
     }).search;
   }
 
-  async search(input: { query: string; topic: WebSearchTopic }): Promise<WebSearchResponse> {
+  async search(
+    input: { query: string; topic: WebSearchTopic },
+    signal?: AbortSignal,
+  ): Promise<WebSearchResponse> {
+    signal?.throwIfAborted();
     const query = input.query.trim();
     if (!query) {
       throw new Error("Web search query must not be empty.");
@@ -49,6 +53,7 @@ export class TavilySearchClient {
       includeRawContent: false,
       ...(input.topic === "news" ? { days: 7 } : {}),
     });
+    signal?.throwIfAborted();
     return {
       query: response.query,
       ...(response.answer ? { answer: response.answer } : {}),

@@ -87,3 +87,19 @@ test("normalizes omitted content in a tool-call response", async () => {
   assert.equal(response.content, null);
   assert.equal(response.tool_calls?.[0]?.function.name, "execute_code");
 });
+
+test("forwards caller cancellation to the NIM request", async () => {
+  const controller = new AbortController();
+  let requestSignal: AbortSignal | null | undefined;
+  const client = new NvidiaNimClient({
+    apiKey: "test-key",
+    fetch: async (_input, init) => {
+      requestSignal = init?.signal;
+      return Response.json({ choices: [{ message: { role: "assistant", content: "Hello." } }] });
+    },
+  });
+
+  await client.complete([{ role: "user", content: "Hello" }], undefined, "auto", controller.signal);
+
+  assert.equal(requestSignal, controller.signal);
+});

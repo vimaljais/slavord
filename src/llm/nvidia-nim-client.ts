@@ -57,6 +57,7 @@ export class NvidiaNimClient {
     messages: ChatMessage[],
     tools?: ChatTool[],
     toolChoice: ChatToolChoice = "auto",
+    signal?: AbortSignal,
   ): Promise<AssistantCompletion> {
     const response = await this.#fetch(`${this.#baseUrl}/chat/completions`, {
       method: "POST",
@@ -75,6 +76,7 @@ export class NvidiaNimClient {
         chat_template_kwargs: { enable_thinking: false },
         ...(tools ? { tools, tool_choice: toolChoice } : {}),
       }),
+      ...(signal ? { signal } : {}),
     });
 
     if (!response.ok) {

@@ -12,6 +12,7 @@ import {
   ConversationMemoryStore,
   conversationKey,
 } from "../agent/conversation-memory.ts";
+import { TurnController } from "../agent/turn-controller.ts";
 import {
   loadLocalEnvironment,
   optionalNumberInRange,
@@ -81,6 +82,7 @@ const memoryMaxTurns = optionalPositiveInteger("MEMORY_MAX_TURNS");
 const memoryMaxCharacters = optionalPositiveInteger("MEMORY_MAX_CHARACTERS");
 const botUsername = "mac";
 const activeChannels = new Set<string>();
+const turns = new TurnController();
 const memory = new ConversationMemoryStore({
   ...(memoryMaxTurns === undefined ? {} : { maxTurns: memoryMaxTurns }),
   ...(memoryMaxCharacters === undefined ? {} : { maxCharacters: memoryMaxCharacters }),
@@ -132,6 +134,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await handleStatus(interaction);
     } else if (interaction.commandName === "forget") {
       const key = conversationKey(interaction.guildId, interaction.channelId);
+      turns.cancel(key);
       const cleared = memory.clear(key);
       log.info("conversation_memory_cleared", {
         guildId: interaction.guildId,
@@ -144,6 +147,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await interaction.reply("I've forgotten this channel's conversation.");
     }
   } catch (error) {
+    if (isAbortError(error)) {
+      log.info("command_cancelled", { command: interaction.commandName });
+      const message = "That request was cancelled.";
+      if (interaction.deferred || interaction.replied) {
+        await interaction.editReply(message).catch(() => undefined);
+      } else {
+        await interaction.reply({ content: message, flags: MessageFlags.Ephemeral }).catch(() => undefined);
+      }
+      return;
+    }
     log.error("command_failed", error, { command: interaction.commandName });
     const message = "I couldn't complete that request. Check the bot logs for details.";
     if (interaction.deferred || interaction.replied) {
@@ -166,18 +179,26 @@ async function handleAsk(interaction: ChatInputCommandInteraction): Promise<void
 
   await interaction.deferReply();
   const prompt = interaction.options.getString("prompt", true);
-  const result = await runRememberedTurn(
-    key,
-    `${interaction.user.displayName}: ${prompt}`,
-  );
-  const chunks = splitDiscordMessage(result.text);
-  await interaction.editReply({
-    content: chunks[0]!,
-    files: createExecutionAttachments(result),
-    allowedMentions: { parse: [] },
-  });
-  for (const chunk of chunks.slice(1)) {
-    await interaction.followUp({ content: chunk, allowedMentions: { parse: [] } });
+  const turn = turns.start(key);
+  try {
+    const result = await runRememberedTurn(
+      key,
+      `${interaction.user.displayName}: ${prompt}`,
+      undefined,
+      turn.signal,
+    );
+    turn.signal.throwIfAborted();
+    const chunks = splitDiscordMessage(result.text);
+    await interaction.editReply({
+      content: chunks[0]!,
+      files: createExecutionAttachments(result),
+      allowedMentions: { parse: [] },
+    });
+    for (const chunk of chunks.slice(1)) {
+      await interaction.followUp({ content: chunk, allowedMentions: { parse: [] } });
+    }
+  } finally {
+    turn.finish();
   }
 }
 
@@ -190,7 +211,13 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     });
     return;
   }
+  const key = conversationKey(session.guildId, session.textChannelId);
+  const followUpActive = voiceFollowUps.isActive(utterance.guildId, utterance.userId);
   if (!isUtteranceLongEnough(utterance.durationMs, voiceMinUtteranceMs)) {
+    if (voiceSessions.isSpeaking(utterance.guildId) || followUpActive) {
+      await handleShortControlUtterance(utterance, key);
+      return;
+    }
     log.info("activation_rejected", {
       guildId: utterance.guildId,
       userId: utterance.userId,
@@ -206,7 +233,6 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     return;
   }
 
-  const key = conversationKey(session.guildId, session.textChannelId);
   if (activeChannels.has(key)) {
     log.info("activation_rejected", {
       guildId: utterance.guildId,
@@ -216,7 +242,6 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     return;
   }
 
-  const followUpActive = voiceFollowUps.isActive(utterance.guildId, utterance.userId);
   const wakeWordRequired = !followUpActive;
   log.info("voice_activation_started", {
     guildId: utterance.guildId,
@@ -278,6 +303,7 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
   if (followUpActive &&
       transcript.confidence >= voiceMinConfidence &&
       isEndFollowUpCommand(transcript.text)) {
+    turns.cancel(key);
     voiceFollowUps.clear(utterance.guildId, utterance.userId);
     voiceSessions.stopSpeaking(utterance.guildId);
     log.info("voice_follow_up_ended", { guildId: utterance.guildId, userId: utterance.userId });
@@ -287,6 +313,7 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
   if (transcript.confidence >= voiceMinConfidence &&
       voiceSessions.isSpeaking(utterance.guildId) &&
       isStopSpeakingCommand(transcript.text)) {
+    turns.cancel(key);
     voiceSessions.stopSpeaking(utterance.guildId);
     log.info("voice_stop_command", { guildId: utterance.guildId, userId: utterance.userId });
     return;
@@ -304,43 +331,109 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     return;
   }
 
-  if (voiceSessions.stopSpeaking(utterance.guildId)) {
-    log.info("playback_interrupted_by_request", {
+  const turn = turns.start(key);
+  try {
+    if (voiceSessions.stopSpeaking(utterance.guildId)) {
+      log.info("playback_interrupted_by_request", {
+        guildId: utterance.guildId,
+        userId: utterance.userId,
+      });
+    }
+
+    log.info("voice_agent_turn_started", { guildId: utterance.guildId, userId: utterance.userId });
+    const agentStarted = performance.now();
+    const result = await runRememberedTurn(
+      key,
+      `${user.displayName}: ${prompt}`,
+      transcript.language,
+      turn.signal,
+    );
+    turn.signal.throwIfAborted();
+    log.info("voice_agent_response_ready", {
       guildId: utterance.guildId,
       userId: utterance.userId,
+      latencyMs: Math.round(performance.now() - agentStarted),
+      textLength: result.text.length,
     });
+    log.info("speech_synthesis_started", { guildId: utterance.guildId, textLength: result.text.length });
+    const speechLanguage = selectSpeechLanguage(result.text, transcript.language);
+    const pcm = await tts.synthesizeDiscordPcm(result.text, speechLanguage, turn.signal);
+    turn.signal.throwIfAborted();
+    log.info("speech_stream_ready", {
+      guildId: utterance.guildId,
+      language: speechLanguage,
+      provider: tts.provider,
+    });
+    if (await voiceSessions.speak(utterance.guildId, pcm) === "not_connected") {
+      log.info("voice_response_discarded", { guildId: utterance.guildId, reason: "disconnected" });
+      return;
+    }
+    if (!turn.isCurrent()) {
+      return;
+    }
+    voiceFollowUps.activate(utterance.guildId, utterance.userId);
+    log.info("voice_agent_turn_completed", {
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      executions: result.executions.length,
+    });
+  } finally {
+    turn.finish();
   }
+}
 
-  log.info("voice_agent_turn_started", { guildId: utterance.guildId, userId: utterance.userId });
-  const agentStarted = performance.now();
-  const result = await runRememberedTurn(
-    key,
-    `${user.displayName}: ${prompt}`,
-    transcript.language,
-  );
-  log.info("voice_agent_response_ready", {
-    guildId: utterance.guildId,
+async function handleShortControlUtterance(
+  utterance: CapturedUtterance,
+  key: string,
+): Promise<void> {
+  const activation = await transcription.detectActivation({
+    wav: utterance.wav,
+    sessionId: utterance.guildId,
     userId: utterance.userId,
-    latencyMs: Math.round(performance.now() - agentStarted),
-    textLength: result.text.length,
+    requireWakeWord: false,
   });
-  log.info("speech_synthesis_started", { guildId: utterance.guildId, textLength: result.text.length });
-  const speechLanguage = selectSpeechLanguage(result.text, transcript.language);
-  const pcm = await tts.synthesizeDiscordPcm(result.text, speechLanguage);
-  log.info("speech_stream_ready", {
-    guildId: utterance.guildId,
-    language: speechLanguage,
-    provider: tts.provider,
-  });
-  if (await voiceSessions.speak(utterance.guildId, pcm) === "not_connected") {
-    log.info("voice_response_discarded", { guildId: utterance.guildId, reason: "disconnected" });
+  if (!activation.speechDetected) {
+    log.info("activation_rejected", {
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      reason: "short_control_no_speech",
+    });
     return;
   }
-  voiceFollowUps.activate(utterance.guildId, utterance.userId);
-  log.info("voice_agent_turn_completed", {
+  const transcript = await transcription.transcribe({
+    wav: utterance.wav,
+    sessionId: utterance.guildId,
+    userId: utterance.userId,
+  });
+  const confident = transcript.confidence >= voiceMinConfidence &&
+    isPlausibleTranscript(transcript.text, utterance.durationMs);
+  if (confident && isEndFollowUpCommand(transcript.text)) {
+    turns.cancel(key);
+    voiceFollowUps.clear(utterance.guildId, utterance.userId);
+    voiceSessions.stopSpeaking(utterance.guildId);
+    log.info("voice_follow_up_ended", {
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      shortControl: true,
+    });
+    return;
+  }
+  if (confident && voiceSessions.isSpeaking(utterance.guildId) &&
+      isStopSpeakingCommand(transcript.text)) {
+    turns.cancel(key);
+    voiceSessions.stopSpeaking(utterance.guildId);
+    log.info("voice_stop_command", {
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      shortControl: true,
+    });
+    return;
+  }
+  log.info("activation_rejected", {
     guildId: utterance.guildId,
     userId: utterance.userId,
-    executions: result.executions.length,
+    reason: "short_control_not_detected",
+    durationMs: utterance.durationMs,
   });
 }
 
@@ -420,6 +513,9 @@ async function handleLeave(interaction: ChatInputCommandInteraction): Promise<vo
     return;
   }
   const session = voiceSessions.session;
+  if (session?.guildId === interaction.guildId) {
+    turns.cancel(conversationKey(session.guildId, session.textChannelId));
+  }
   const left = voiceSessions.leave(interaction.guildId);
   if (left && session) {
     memory.clear(conversationKey(session.guildId, session.textChannelId));
@@ -435,11 +531,13 @@ async function runRememberedTurn(
   key: string,
   prompt: string,
   inputLanguage?: string,
+  signal?: AbortSignal,
 ) {
   activeChannels.add(key);
   const memoryRevision = memory.revision(key);
   try {
-    const result = await agent.run(prompt, inputLanguage, memory.history(key));
+    const result = await agent.run(prompt, inputLanguage, memory.history(key), signal);
+    signal?.throwIfAborted();
     const remembered = memory.append(key, prompt, result.text, memoryRevision);
     log.info("conversation_memory_updated", {
       conversation: key,
@@ -473,6 +571,11 @@ async function handleStop(interaction: ChatInputCommandInteraction): Promise<voi
     await interaction.reply({ content: "There is no server voice session here.", flags: MessageFlags.Ephemeral });
     return;
   }
+  const session = voiceSessions.session;
+  if (session?.guildId === interaction.guildId) {
+    turns.cancel(conversationKey(session.guildId, session.textChannelId));
+  }
+  voiceSessions.stopSpeaking(interaction.guildId);
   const result = voiceSessions.stop(interaction.guildId);
   if (result === "stopped") {
     voiceFollowUps.clearGuild(interaction.guildId);
@@ -485,6 +588,10 @@ async function handleStop(interaction: ChatInputCommandInteraction): Promise<voi
         ? "Listening is already paused."
         : "There is no active voice session in this server.",
   );
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
 }
 
 async function handleStatus(interaction: ChatInputCommandInteraction): Promise<void> {

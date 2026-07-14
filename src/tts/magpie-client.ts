@@ -39,6 +39,7 @@ export class MagpieTtsClient implements SpeechSynthesizer {
   async synthesizeDiscordPcm(
     text: string,
     language: SpeechLanguage,
+    signal?: AbortSignal,
   ): Promise<AsyncIterable<Buffer>> {
     if (!text.trim()) {
       throw new Error("Speech text must not be empty.");
@@ -56,7 +57,7 @@ export class MagpieTtsClient implements SpeechSynthesizer {
       method: "POST",
       ...(this.#apiKey ? { headers: { Authorization: `Bearer ${this.#apiKey}` } } : {}),
       body: form,
-      signal: AbortSignal.timeout(this.#timeoutMs),
+      signal: requestSignal(signal, this.#timeoutMs),
     });
     if (!response.ok) {
       throw new Error(`Magpie speech synthesis failed with HTTP ${response.status}.`);
@@ -66,6 +67,11 @@ export class MagpieTtsClient implements SpeechSynthesizer {
     }
     return convertPcmStream(response.body, this.#sampleRateHz);
   }
+}
+
+function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 export function selectSpeechStyle(text: string): SpeechStyle {

@@ -101,3 +101,23 @@ test("reports a ready transcription runtime", async () => {
     gpu: "AMD Radeon RX 9070 XT",
   });
 });
+
+test("aborts transcription when the caller cancels", async () => {
+  const controller = new AbortController();
+  const client = new TranscriptionClient({
+    baseUrl: "http://stt.test",
+    fetch: async (_input, init) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    }),
+  });
+  const pending = client.transcribe({
+    wav: Buffer.from("wav"),
+    sessionId: "session",
+    userId: "user",
+    signal: controller.signal,
+  });
+
+  controller.abort();
+
+  await assert.rejects(pending, /aborted/i);
+});

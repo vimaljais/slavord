@@ -86,7 +86,7 @@ export class OrchestratorClient {
     }
   }
 
-  async execute(request: ExecuteCodeRequest): Promise<ExecuteCodeOutcome> {
+  async execute(request: ExecuteCodeRequest, signal?: AbortSignal): Promise<ExecuteCodeOutcome> {
     const validationMessage = this.#validateRequest(request);
     if (validationMessage) {
       return { kind: "bad_request", message: validationMessage };
@@ -104,8 +104,12 @@ export class OrchestratorClient {
             : {}),
         },
         body: JSON.stringify(request),
+        ...(signal ? { signal } : {}),
       });
     } catch (error) {
+      if (signal?.aborted) {
+        throw error;
+      }
       return {
         kind: "unavailable",
         message: error instanceof Error ? error.message : "Sandbox unavailable.",
