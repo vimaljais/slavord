@@ -74,6 +74,8 @@ class VoiceActivationResponse(BaseModel):
     wakeWordDetected: bool
     confidence: float
     durationMs: int
+    text: str | None = None
+    language: str | None = None
 
 
 class SpeechRequest(BaseModel):
@@ -246,6 +248,8 @@ async def voice_activation(
         wakeWordDetected=wake_word_detected,
         confidence=confidence,
         durationMs=duration_ms,
+        text=wake_text or None,
+        language=detect_text_language(wake_text) if wake_text else None,
     )
 
 
@@ -330,7 +334,7 @@ def run_wake_inference(
         generated = runtime.wake_model.generate(
             inputs.input_features.to(device=runtime.wake_device, dtype=runtime.wake_dtype),
             attention_mask=inputs.attention_mask.to(runtime.wake_device),
-            max_new_tokens=32,
+            max_new_tokens=256,
             prompt_ids=runtime.wake_prompt_ids,
             task="transcribe",
             return_dict_in_generate=True,

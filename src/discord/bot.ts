@@ -271,22 +271,21 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     return;
   }
 
-  log.info("transcription_started", {
-    guildId: utterance.guildId,
-    userId: utterance.userId,
-    durationMs: utterance.durationMs,
-  });
-  const transcript = await transcription.transcribe({
-    wav: utterance.wav,
-    sessionId: utterance.guildId,
-    userId: utterance.userId,
-  });
+  const transcript = activation.text && activation.language
+    ? {
+        text: activation.text,
+        language: activation.language,
+        confidence: activation.confidence,
+        durationMs: activation.durationMs,
+      }
+    : await transcribeUtterance(utterance);
   log.info("transcription_completed", {
     guildId: utterance.guildId,
     userId: utterance.userId,
     language: transcript.language,
     confidence: transcript.confidence,
     textLength: transcript.text.length,
+    reusedActivation: Boolean(activation.text),
     ...(process.env.LOG_TRANSCRIPTS === "true" ? { transcript: transcript.text } : {}),
   });
   if (!isPlausibleTranscript(transcript.text, utterance.durationMs)) {
@@ -400,11 +399,14 @@ async function handleShortControlUtterance(
     });
     return;
   }
-  const transcript = await transcription.transcribe({
-    wav: utterance.wav,
-    sessionId: utterance.guildId,
-    userId: utterance.userId,
-  });
+  const transcript = activation.text && activation.language
+    ? {
+        text: activation.text,
+        language: activation.language,
+        confidence: activation.confidence,
+        durationMs: activation.durationMs,
+      }
+    : await transcribeUtterance(utterance);
   const confident = transcript.confidence >= voiceMinConfidence &&
     isPlausibleTranscript(transcript.text, utterance.durationMs);
   if (confident && isEndFollowUpCommand(transcript.text)) {
@@ -434,6 +436,19 @@ async function handleShortControlUtterance(
     userId: utterance.userId,
     reason: "short_control_not_detected",
     durationMs: utterance.durationMs,
+  });
+}
+
+async function transcribeUtterance(utterance: CapturedUtterance) {
+  log.info("transcription_started", {
+    guildId: utterance.guildId,
+    userId: utterance.userId,
+    durationMs: utterance.durationMs,
+  });
+  return transcription.transcribe({
+    wav: utterance.wav,
+    sessionId: utterance.guildId,
+    userId: utterance.userId,
   });
 }
 

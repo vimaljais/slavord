@@ -10,6 +10,8 @@ export type VoiceActivationResult = {
   wakeWordDetected: boolean;
   confidence: number;
   durationMs: number;
+  text?: string;
+  language?: string;
 };
 
 export type TranscriptionClientOptions = {
@@ -145,10 +147,18 @@ function parseVoiceActivation(value: unknown): VoiceActivationResult {
   ) {
     throw new Error("Voice activation service returned an invalid response.");
   }
+  const text = "text" in value ? value.text : undefined;
+  const language = "language" in value ? value.language : undefined;
+  if ((text !== undefined && text !== null && typeof text !== "string") ||
+      (language !== undefined && language !== null && typeof language !== "string") ||
+      (typeof text === "string") !== (typeof language === "string")) {
+    throw new Error("Voice activation service returned an invalid transcript.");
+  }
   return {
     speechDetected: value.speechDetected,
     wakeWordDetected: value.wakeWordDetected,
     confidence: value.confidence,
     durationMs: value.durationMs,
+    ...(typeof text === "string" && typeof language === "string" ? { text, language } : {}),
   };
 }

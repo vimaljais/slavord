@@ -72,6 +72,30 @@ test("requests CPU voice activation before full transcription", async () => {
   assert.equal(result.wakeWordDetected, true);
 });
 
+test("accepts a reusable transcript from voice activation", async () => {
+  const client = new TranscriptionClient({
+    baseUrl: "http://stt.test",
+    fetch: async () => Response.json({
+      speechDetected: true,
+      wakeWordDetected: true,
+      confidence: 0.91,
+      durationMs: 2_400,
+      text: "Mac, what time is it?",
+      language: "en",
+    }),
+  });
+
+  const result = await client.detectActivation({
+    wav: Buffer.from("wav"),
+    sessionId: "session",
+    userId: "user",
+    requireWakeWord: true,
+  });
+
+  assert.equal(result.text, "Mac, what time is it?");
+  assert.equal(result.language, "en");
+});
+
 test("rejects malformed voice activation responses", async () => {
   const client = new TranscriptionClient({
     fetch: async () => Response.json({ speechDetected: true }),
