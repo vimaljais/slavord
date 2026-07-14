@@ -45,6 +45,30 @@ test("grounds voice response language and uses a relaxed style", async () => {
   assert.match(systemMessage, /Avoid customer-service phrases/);
 });
 
+test("includes bounded conversation history before a follow-up request", async () => {
+  let request: ChatMessage[] = [];
+  const agent = new ConversationAgent(
+    {
+      complete: async (messages) => {
+        request = structuredClone(messages);
+        return { role: "assistant", content: "Atlas is your project." };
+      },
+    },
+    { execute: async () => { throw new Error("must not execute"); } },
+  );
+
+  await agent.run("What is its name?", "en", [
+    { role: "user", content: "Asha: My project is called Atlas." },
+    { role: "assistant", content: "Got it, your project is called Atlas." },
+  ]);
+
+  assert.deepEqual(request.slice(1), [
+    { role: "user", content: "Asha: My project is called Atlas." },
+    { role: "assistant", content: "Got it, your project is called Atlas." },
+    { role: "user", content: "What is its name?" },
+  ]);
+});
+
 test("executes a NIM tool call and returns the grounded final answer", async () => {
   const requests: ChatMessage[][] = [];
   const responses: Array<ChatMessage & { role: "assistant" }> = [

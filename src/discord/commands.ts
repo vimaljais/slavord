@@ -27,6 +27,6 @@ export const commands = [
     .setName("status")
     .setDescription("Check the bot and sandbox status."),
   new SlashCommandBuilder()
-    .setName("reset")
-    .setDescription("Clear this channel's in-memory conversation state."),
+    .setName("forget")
+    .setDescription("Forget this channel's in-memory conversation."),
 ].map((command) => command.toJSON());

@@ -42,6 +42,51 @@ test("rejects malformed transcription responses", async () => {
   );
 });
 
+test("requests CPU voice activation before full transcription", async () => {
+  let requestUrl = "";
+  let requestInit: RequestInit | undefined;
+  const client = new TranscriptionClient({
+    baseUrl: "http://ai-runtime.test/",
+    fetch: async (input, init) => {
+      requestUrl = String(input);
+      requestInit = init;
+      return Response.json({
+        speechDetected: true,
+        wakeWordDetected: true,
+        confidence: 0.88,
+        durationMs: 900,
+      });
+    },
+  });
+
+  const result = await client.detectActivation({
+    wav: Buffer.from("wav"),
+    sessionId: "session-1",
+    userId: "user-1",
+    requireWakeWord: true,
+  });
+
+  assert.equal(requestUrl, "http://ai-runtime.test/v1/voice-activation");
+  const headers = new Headers(requestInit?.headers);
+  assert.equal(headers.get("X-Wake-Word-Required"), "true");
+  assert.equal(result.wakeWordDetected, true);
+});
+
+test("rejects malformed voice activation responses", async () => {
+  const client = new TranscriptionClient({
+    fetch: async () => Response.json({ speechDetected: true }),
+  });
+  await assert.rejects(
+    () => client.detectActivation({
+      wav: Buffer.from("wav"),
+      sessionId: "s",
+      userId: "u",
+      requireWakeWord: false,
+    }),
+    /invalid response/,
+  );
+});
+
 test("reports a ready transcription runtime", async () => {
   const client = new TranscriptionClient({
     fetch: async () => Response.json({

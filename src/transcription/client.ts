@@ -5,6 +5,13 @@ export type TranscriptionResult = {
   durationMs: number;
 };
 
+export type VoiceActivationResult = {
+  speechDetected: boolean;
+  wakeWordDetected: boolean;
+  confidence: number;
+  durationMs: number;
+};
+
 export type TranscriptionClientOptions = {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
@@ -68,6 +75,29 @@ export class TranscriptionClient {
     }
     return parseTranscription(await response.json());
   }
+
+  async detectActivation(input: {
+    wav: Buffer;
+    sessionId: string;
+    userId: string;
+    requireWakeWord: boolean;
+  }): Promise<VoiceActivationResult> {
+    const response = await this.#fetch(`${this.#baseUrl}/v1/voice-activation`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "audio/wav",
+        "X-Session-ID": input.sessionId,
+        "X-Discord-User-ID": input.userId,
+        "X-Wake-Word-Required": String(input.requireWakeWord),
+      },
+      body: new Uint8Array(input.wav),
+      signal: AbortSignal.timeout(this.#timeoutMs),
+    });
+    if (!response.ok) {
+      throw new Error(`Voice activation request failed with HTTP ${response.status}.`);
+    }
+    return parseVoiceActivation(await response.json());
+  }
 }
 
 function parseTranscription(value: unknown): TranscriptionResult {
@@ -88,6 +118,29 @@ function parseTranscription(value: unknown): TranscriptionResult {
   return {
     text: value.text,
     language: value.language,
+    confidence: value.confidence,
+    durationMs: value.durationMs,
+  };
+}
+
+function parseVoiceActivation(value: unknown): VoiceActivationResult {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("speechDetected" in value) ||
+    typeof value.speechDetected !== "boolean" ||
+    !("wakeWordDetected" in value) ||
+    typeof value.wakeWordDetected !== "boolean" ||
+    !("confidence" in value) ||
+    typeof value.confidence !== "number" ||
+    !("durationMs" in value) ||
+    typeof value.durationMs !== "number"
+  ) {
+    throw new Error("Voice activation service returned an invalid response.");
+  }
+  return {
+    speechDetected: value.speechDetected,
+    wakeWordDetected: value.wakeWordDetected,
     confidence: value.confidence,
     durationMs: value.durationMs,
   };

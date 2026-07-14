@@ -27,7 +27,7 @@ receive a concise spoken explanation plus complete text output in Discord.
 
 ### Included
 
-- `/join`, `/leave`, `/listen`, `/stop`, `/status`, and `/reset` commands.
+- `/join`, `/leave`, `/listen`, `/stop`, `/status`, and `/forget` commands.
 - Per-user Discord audio reception and speaker attribution.
 - Speech-to-text on the local AMD GPU.
 - Short-term, channel-scoped conversation memory.
@@ -35,7 +35,7 @@ receive a concise spoken explanation plus complete text output in Discord.
 - Code execution using the existing `POST /execute` API.
 - Text-to-speech playback into the Discord voice channel.
 - Full text responses and code results in a companion text channel.
-- Visible listening state, consent notice, audit events, and deletion on reset.
+- Visible listening state, consent notice, audit events, and deletion on forget.
 - Interruption handling: user speech stops or suppresses bot playback.
 
 ### Explicitly excluded
@@ -518,7 +518,7 @@ orchestrator response correctly.
 - Implement text conversation in a single development guild.
 - Connect the local LLM with only the `execute_code` schema.
 - Post code before execution and structured results afterward.
-- Add rate limits, output caps, audit metadata, and `/reset`.
+- Add rate limits, output caps, audit metadata, and `/forget`.
 
 **Exit criterion:** ten representative text requests either answer directly or
 execute exactly once with correct success/failure reporting.
@@ -671,7 +671,7 @@ and ephemeral. A trustworthy stop behavior is part of the core product.
 - [ ] Success, code failure, timeout, auth failure, and outage are distinct.
 - [ ] Long code and output are posted as text, not read aloud.
 - [ ] Playback can be interrupted by a participant.
-- [ ] Session memory disappears on `/reset`, `/leave`, or idle expiry.
+- [ ] Session memory disappears on `/forget`, `/leave`, or idle expiry.
 - [ ] Tests cover all four supported languages.
 - [ ] No sandbox container remains after success, failure, or timeout.
 - [ ] One-hour multi-user voice soak test passes.

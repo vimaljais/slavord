@@ -72,7 +72,11 @@ export class ConversationAgent {
     private readonly webSearch?: Pick<TavilySearchClient, "search">,
   ) {}
 
-  async run(prompt: string, inputLanguage?: string): Promise<AgentTurnResult> {
+  async run(
+    prompt: string,
+    inputLanguage?: string,
+    history: ChatMessage[] = [],
+  ): Promise<AgentTurnResult> {
     const executionRequested = shouldOfferExecution(prompt);
     const webSearchRequested = shouldOfferWebSearch(prompt);
       if (webSearchRequested && !this.webSearch) {
@@ -87,6 +91,7 @@ export class ConversationAgent {
         role: "system",
         content: systemPrompt(Boolean(this.webSearch), new Date(), inputLanguage),
       },
+      ...history,
       { role: "user", content: prompt },
     ];
     const executions: AgentExecution[] = [];

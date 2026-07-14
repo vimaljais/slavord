@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -21,7 +22,11 @@ from pydantic import BaseModel, Field
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
 MODEL_ID = os.getenv("WHISPER_MODEL", "openai/whisper-large-v3-turbo")
+WAKE_WORD_MODEL_ID = os.getenv("WAKE_WORD_MODEL", "openai/whisper-tiny")
 MAX_AUDIO_BYTES = int(os.getenv("MAX_AUDIO_BYTES", str(2 * 1024 * 1024)))
+VOICE_VAD_RMS_THRESHOLD = float(os.getenv("VOICE_VAD_RMS_THRESHOLD", "0.003"))
+VOICE_VAD_MIN_SPEECH_MS = int(os.getenv("VOICE_VAD_MIN_SPEECH_MS", "120"))
+WAKE_WORD_MIN_CONFIDENCE = float(os.getenv("WAKE_WORD_MIN_CONFIDENCE", "0.20"))
 KOKORO_MODEL = os.getenv("KOKORO_MODEL", "hexgrad/Kokoro-82M")
 KOKORO_ENGLISH_VOICE = os.getenv("KOKORO_ENGLISH_VOICE", "af_heart")
 KOKORO_HINDI_VOICE = os.getenv("KOKORO_HINDI_VOICE", "hf_alpha")
@@ -39,20 +44,31 @@ def log(event: str, **fields: Any) -> None:
 class Runtime:
     model: AutoModelForSpeechSeq2Seq
     processor: AutoProcessor
+    wake_model: AutoModelForSpeechSeq2Seq
+    wake_processor: AutoProcessor
     tts_pipelines: dict[str, KPipeline]
     device: torch.device
     dtype: torch.dtype
     prompt_ids: torch.Tensor
+    wake_prompt_ids: torch.Tensor
 
 
 runtime: Runtime | None = None
 inference_lock = asyncio.Lock()
+activation_lock = asyncio.Lock()
 speech_lock = asyncio.Lock()
 
 
 class TranscriptionResponse(BaseModel):
     text: str
     language: str
+    confidence: float
+    durationMs: int
+
+
+class VoiceActivationResponse(BaseModel):
+    speechDetected: bool
+    wakeWordDetected: bool
     confidence: float
     durationMs: int
 
@@ -81,6 +97,15 @@ async def lifespan(_: FastAPI):
         use_safetensors=True,
     ).to(device)
     model.eval()
+    log("wake_model_loading", model=WAKE_WORD_MODEL_ID, device="cpu")
+    wake_processor = AutoProcessor.from_pretrained(WAKE_WORD_MODEL_ID)
+    wake_model = AutoModelForSpeechSeq2Seq.from_pretrained(
+        WAKE_WORD_MODEL_ID,
+        dtype=torch.float32,
+        low_cpu_mem_usage=True,
+        use_safetensors=True,
+    ).to("cpu")
+    wake_model.eval()
     log("tts_model_loading", model=KOKORO_MODEL, device="cpu", languages=["en", "hi"])
     tts_model = KModel(repo_id=KOKORO_MODEL).to("cpu").eval()
     tts_pipelines = {
@@ -92,13 +117,21 @@ async def lifespan(_: FastAPI):
         device=device,
         dtype=torch.long,
     )
+    wake_prompt_ids = torch.as_tensor(
+        wake_processor.get_prompt_ids("Mac, मैक"),
+        device="cpu",
+        dtype=torch.long,
+    )
     runtime = Runtime(
         model=model,
         processor=processor,
+        wake_model=wake_model,
+        wake_processor=wake_processor,
         tts_pipelines=tts_pipelines,
         device=device,
         dtype=dtype,
         prompt_ids=prompt_ids,
+        wake_prompt_ids=wake_prompt_ids,
     )
     log(
         "model_ready",
@@ -131,16 +164,9 @@ async def transcribe(
     x_discord_user_id: str = Header(...),
 ) -> TranscriptionResponse:
     body = await request.body()
-    if not body or len(body) > MAX_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="Audio body is empty or too large.")
-    try:
-        audio, sample_rate = sf.read(io.BytesIO(body), dtype="float32", always_2d=False)
-    except Exception as error:
-        raise HTTPException(status_code=400, detail="Audio body must be a valid WAV file.") from error
-    if sample_rate != 16_000 or audio.ndim != 1:
-        raise HTTPException(status_code=400, detail="Audio must be 16 kHz mono WAV.")
+    audio = read_audio(body)
 
-    duration_ms = round((len(audio) / sample_rate) * 1000)
+    duration_ms = round((len(audio) / 16_000) * 1000)
     started = time.perf_counter()
     log(
         "transcription_started",
@@ -164,6 +190,45 @@ async def transcribe(
     return TranscriptionResponse(
         text=text,
         language=language,
+        confidence=confidence,
+        durationMs=duration_ms,
+    )
+
+
+@app.post("/v1/voice-activation", response_model=VoiceActivationResponse)
+async def voice_activation(
+    request: Request,
+    x_session_id: str = Header(...),
+    x_discord_user_id: str = Header(...),
+    x_wake_word_required: bool = Header(True),
+) -> VoiceActivationResponse:
+    body = await request.body()
+    audio = read_audio(body)
+    duration_ms = round((len(audio) / 16_000) * 1000)
+    started = time.perf_counter()
+    speech_detected = detect_speech(audio)
+    wake_word_detected = False
+    confidence = 0.0
+    wake_text = ""
+    if speech_detected and x_wake_word_required:
+        async with activation_lock:
+            wake_text, confidence = await asyncio.to_thread(run_wake_inference, audio)
+        wake_word_detected = confidence >= WAKE_WORD_MIN_CONFIDENCE and has_wake_word(wake_text)
+    log(
+        "voice_activation_completed",
+        sessionId=x_session_id,
+        userId=x_discord_user_id,
+        durationMs=duration_ms,
+        latencyMs=round((time.perf_counter() - started) * 1000),
+        speechDetected=speech_detected,
+        wakeWordRequired=x_wake_word_required,
+        wakeWordDetected=wake_word_detected,
+        confidence=round(confidence, 4),
+        wakeTextLength=len(wake_text),
+    )
+    return VoiceActivationResponse(
+        speechDetected=speech_detected,
+        wakeWordDetected=wake_word_detected,
         confidence=confidence,
         durationMs=duration_ms,
     )
@@ -207,6 +272,69 @@ def synthesize_speech(text: str, language: str) -> bytes:
 
 def detect_text_language(text: str) -> str:
     return "hi" if any("\u0900" <= character <= "\u097f" for character in text) else "en"
+
+
+def read_audio(body: bytes) -> np.ndarray[Any, np.dtype[np.float32]]:
+    if not body or len(body) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio body is empty or too large.")
+    try:
+        audio, sample_rate = sf.read(io.BytesIO(body), dtype="float32", always_2d=False)
+    except Exception as error:
+        raise HTTPException(status_code=400, detail="Audio body must be a valid WAV file.") from error
+    if sample_rate != 16_000 or audio.ndim != 1:
+        raise HTTPException(status_code=400, detail="Audio must be 16 kHz mono WAV.")
+    return audio
+
+
+def detect_speech(audio: np.ndarray[Any, np.dtype[np.float32]]) -> bool:
+    frame_samples = 480
+    minimum_frames = max(1, math.ceil(VOICE_VAD_MIN_SPEECH_MS / 30))
+    speech_frames = 0
+    for offset in range(0, len(audio) - frame_samples + 1, frame_samples):
+        frame = audio[offset:offset + frame_samples]
+        rms = float(np.sqrt(np.mean(np.square(frame))))
+        if rms >= VOICE_VAD_RMS_THRESHOLD:
+            speech_frames += 1
+            if speech_frames >= minimum_frames:
+                return True
+    return False
+
+
+def run_wake_inference(
+    audio: np.ndarray[Any, np.dtype[np.float32]],
+) -> tuple[str, float]:
+    if runtime is None:
+        raise RuntimeError("Wake-word model is not ready.")
+    inputs = runtime.wake_processor(
+        audio,
+        sampling_rate=16_000,
+        return_attention_mask=True,
+        return_tensors="pt",
+    )
+    with torch.inference_mode():
+        generated = runtime.wake_model.generate(
+            inputs.input_features.to(device="cpu", dtype=torch.float32),
+            attention_mask=inputs.attention_mask.to("cpu"),
+            max_new_tokens=32,
+            prompt_ids=runtime.wake_prompt_ids,
+            task="transcribe",
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+        token_log_probabilities = runtime.wake_model.compute_transition_scores(
+            generated.sequences,
+            generated.scores,
+            normalize_logits=True,
+        )
+    text = runtime.wake_processor.batch_decode(
+        generated.sequences,
+        skip_special_tokens=True,
+    )[0].strip()
+    return text, token_confidence(token_log_probabilities)
+
+
+def has_wake_word(text: str) -> bool:
+    return re.match(r"^\s*(?:(?:hey\s+)?ma(?:c|ck)\b|मैक(?:\s|[,.:!?।]|$))", text, re.I) is not None
 
 
 def run_inference(audio: np.ndarray[Any, np.dtype[np.float32]]) -> tuple[str, float, str]:

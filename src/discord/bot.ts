@@ -9,6 +9,10 @@ import {
 } from "discord.js";
 import { ConversationAgent } from "../agent/conversation-agent.ts";
 import {
+  ConversationMemoryStore,
+  conversationKey,
+} from "../agent/conversation-memory.ts";
+import {
   loadLocalEnvironment,
   optionalNumberInRange,
   optionalPositiveInteger,
@@ -32,6 +36,7 @@ import {
   isStopSpeakingCommand,
 } from "../voice/activation.ts";
 import { DiscordVoiceConnector, type CapturedUtterance } from "../voice/discord-voice-connector.ts";
+import { VoiceFollowUpTracker } from "../voice/follow-up.ts";
 import { VoiceSessionManager } from "../voice/session-manager.ts";
 import { createExecutionAttachments, splitDiscordMessage } from "./response.ts";
 
@@ -69,8 +74,16 @@ const tts: SpeechSynthesizer = createSpeechSynthesizer();
 const log = new Logger("discord-bot");
 const voiceMinConfidence = optionalNumberInRange("VOICE_MIN_CONFIDENCE", 0, 1) ?? 0.35;
 const voiceMinUtteranceMs = optionalPositiveInteger("VOICE_MIN_UTTERANCE_MS") ?? 600;
+const voiceFollowUpMs = optionalPositiveInteger("VOICE_FOLLOW_UP_MS") ?? 30_000;
+const memoryMaxTurns = optionalPositiveInteger("MEMORY_MAX_TURNS");
+const memoryMaxCharacters = optionalPositiveInteger("MEMORY_MAX_CHARACTERS");
 const botUsername = "mac";
 const activeChannels = new Set<string>();
+const memory = new ConversationMemoryStore({
+  ...(memoryMaxTurns === undefined ? {} : { maxTurns: memoryMaxTurns }),
+  ...(memoryMaxCharacters === undefined ? {} : { maxCharacters: memoryMaxCharacters }),
+});
+const voiceFollowUps = new VoiceFollowUpTracker(voiceFollowUpMs);
 const voiceSessions = new VoiceSessionManager(
   new DiscordVoiceConnector(handleCapturedUtterance),
 );
@@ -115,9 +128,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await handleStop(interaction);
     } else if (interaction.commandName === "status") {
       await handleStatus(interaction);
-    } else if (interaction.commandName === "reset") {
-      activeChannels.delete(interaction.channelId);
-      await interaction.reply("This channel's in-memory conversation state is clear.");
+    } else if (interaction.commandName === "forget") {
+      const key = conversationKey(interaction.guildId, interaction.channelId);
+      const cleared = memory.clear(key);
+      log.info("conversation_memory_cleared", {
+        guildId: interaction.guildId,
+        channelId: interaction.channelId,
+        hadMemory: cleared,
+      });
+      if (interaction.guildId) {
+        voiceFollowUps.clearGuild(interaction.guildId);
+      }
+      await interaction.reply("I've forgotten this channel's conversation.");
     }
   } catch (error) {
     log.error("command_failed", error, { command: interaction.commandName });
@@ -131,7 +153,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 });
 
 async function handleAsk(interaction: ChatInputCommandInteraction): Promise<void> {
-  if (activeChannels.has(interaction.channelId)) {
+  const key = conversationKey(interaction.guildId, interaction.channelId);
+  if (activeChannels.has(key)) {
     await interaction.reply({
       content: "This channel already has an agent request in progress.",
       flags: MessageFlags.Ephemeral,
@@ -139,22 +162,20 @@ async function handleAsk(interaction: ChatInputCommandInteraction): Promise<void
     return;
   }
 
-  activeChannels.add(interaction.channelId);
   await interaction.deferReply();
-  try {
-    const prompt = interaction.options.getString("prompt", true);
-    const result = await agent.run(prompt);
-    const chunks = splitDiscordMessage(result.text);
-    await interaction.editReply({
-      content: chunks[0]!,
-      files: createExecutionAttachments(result),
-      allowedMentions: { parse: [] },
-    });
-    for (const chunk of chunks.slice(1)) {
-      await interaction.followUp({ content: chunk, allowedMentions: { parse: [] } });
-    }
-  } finally {
-    activeChannels.delete(interaction.channelId);
+  const prompt = interaction.options.getString("prompt", true);
+  const result = await runRememberedTurn(
+    key,
+    `${interaction.user.displayName}: ${prompt}`,
+  );
+  const chunks = splitDiscordMessage(result.text);
+  await interaction.editReply({
+    content: chunks[0]!,
+    files: createExecutionAttachments(result),
+    allowedMentions: { parse: [] },
+  });
+  for (const chunk of chunks.slice(1)) {
+    await interaction.followUp({ content: chunk, allowedMentions: { parse: [] } });
   }
 }
 
@@ -180,6 +201,46 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
   const user = await client.users.fetch(utterance.userId);
   if (user.bot) {
     log.info("utterance_discarded_bot", { userId: utterance.userId });
+    return;
+  }
+
+  const key = conversationKey(session.guildId, session.textChannelId);
+  if (activeChannels.has(key)) {
+    log.info("activation_rejected", {
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      reason: "agent_busy",
+    });
+    return;
+  }
+
+  const followUpActive = voiceFollowUps.isActive(utterance.guildId, utterance.userId);
+  const wakeWordRequired = !followUpActive;
+  log.info("voice_activation_started", {
+    guildId: utterance.guildId,
+    userId: utterance.userId,
+    wakeWordRequired,
+  });
+  const activation = await transcription.detectActivation({
+    wav: utterance.wav,
+    sessionId: utterance.guildId,
+    userId: utterance.userId,
+    requireWakeWord: wakeWordRequired,
+  });
+  log.info("voice_activation_completed", {
+    guildId: utterance.guildId,
+    userId: utterance.userId,
+    speechDetected: activation.speechDetected,
+    wakeWordDetected: activation.wakeWordDetected,
+    confidence: activation.confidence,
+    followUpActive,
+  });
+  if (!activation.speechDetected || (wakeWordRequired && !activation.wakeWordDetected)) {
+    log.info("activation_rejected", {
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      reason: activation.speechDetected ? "wake_word_not_detected" : "no_speech_detected",
+    });
     return;
   }
 
@@ -220,7 +281,8 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     return;
   }
 
-  const prompt = extractVoiceActivation(transcript.text);
+  const activatedPrompt = extractVoiceActivation(transcript.text);
+  const prompt = followUpActive ? activatedPrompt ?? transcript.text.trim() : activatedPrompt;
   if (!prompt || transcript.confidence < voiceMinConfidence) {
     log.info("activation_rejected", {
       guildId: utterance.guildId,
@@ -240,7 +302,11 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
 
   log.info("voice_agent_turn_started", { guildId: utterance.guildId, userId: utterance.userId });
   const agentStarted = performance.now();
-  const result = await agent.run(prompt, transcript.language);
+  const result = await runRememberedTurn(
+    key,
+    `${user.displayName}: ${prompt}`,
+    transcript.language,
+  );
   log.info("voice_agent_response_ready", {
     guildId: utterance.guildId,
     userId: utterance.userId,
@@ -259,6 +325,7 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     log.info("voice_response_discarded", { guildId: utterance.guildId, reason: "disconnected" });
     return;
   }
+  voiceFollowUps.activate(utterance.guildId, utterance.userId);
   log.info("voice_agent_turn_completed", {
     guildId: utterance.guildId,
     userId: utterance.userId,
@@ -330,6 +397,7 @@ async function handleJoin(interaction: ChatInputCommandInteraction): Promise<voi
   } else if (result.kind === "already_joined") {
     await interaction.editReply("I'm already connected there. Listening is still controlled by /listen and /stop.");
   } else {
+    voiceFollowUps.clearGuild(interaction.guildId);
     log.info("voice_session_joined", { guildId: interaction.guildId, voiceChannelId: channel.id });
     await interaction.editReply("Joined and listening. Say “Mac” before a request. Audio is discarded after transcription. Use /stop to pause or /leave to disconnect.");
   }
@@ -340,11 +408,37 @@ async function handleLeave(interaction: ChatInputCommandInteraction): Promise<vo
     await interaction.reply({ content: "There is no server voice session here.", flags: MessageFlags.Ephemeral });
     return;
   }
+  const session = voiceSessions.session;
   const left = voiceSessions.leave(interaction.guildId);
+  if (left && session) {
+    memory.clear(conversationKey(session.guildId, session.textChannelId));
+    voiceFollowUps.clearGuild(session.guildId);
+  }
   log.info("voice_session_leave", { guildId: interaction.guildId, left });
   await interaction.reply(left
     ? "Voice session ended. In-memory voice state has been discarded."
     : "There is no active voice session in this server.");
+}
+
+async function runRememberedTurn(
+  key: string,
+  prompt: string,
+  inputLanguage?: string,
+) {
+  activeChannels.add(key);
+  const memoryRevision = memory.revision(key);
+  try {
+    const result = await agent.run(prompt, inputLanguage, memory.history(key));
+    const remembered = memory.append(key, prompt, result.text, memoryRevision);
+    log.info("conversation_memory_updated", {
+      conversation: key,
+      turns: memory.turnCount(key),
+      remembered,
+    });
+    return result;
+  } finally {
+    activeChannels.delete(key);
+  }
 }
 
 async function handleListen(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -369,6 +463,9 @@ async function handleStop(interaction: ChatInputCommandInteraction): Promise<voi
     return;
   }
   const result = voiceSessions.stop(interaction.guildId);
+  if (result === "stopped") {
+    voiceFollowUps.clearGuild(interaction.guildId);
+  }
   log.info("voice_stop", { guildId: interaction.guildId, result });
   await interaction.reply(
     result === "stopped"
@@ -395,8 +492,11 @@ async function handleStatus(interaction: ChatInputCommandInteraction): Promise<v
   const speechStatus = speechHealth.ok
     ? `ready (${speechHealth.model} on ${speechHealth.gpu})`
     : `unavailable (${speechHealth.message})`;
+  const rememberedTurns = memory.turnCount(
+    conversationKey(interaction.guildId, interaction.channelId),
+  );
   await interaction.editReply(
-    `Bot: ready\nNVIDIA NIM: configured\nWeb search: ${webSearch ? "ready (Tavily)" : "unavailable (set TAVILY_API_KEY)"}\nSandbox: ${sandboxStatus}\nSpeech-to-text: ${speechStatus}\nText-to-speech: ${tts.provider}\nVoice: ${voiceStatus}`,
+    `Bot: ready\nNVIDIA NIM: configured\nWeb search: ${webSearch ? "ready (Tavily)" : "unavailable (set TAVILY_API_KEY)"}\nSandbox: ${sandboxStatus}\nSpeech-to-text: ${speechStatus}\nText-to-speech: ${tts.provider}\nVoice: ${voiceStatus}\nMemory: ${rememberedTurns} turns in this channel`,
   );
 }
 

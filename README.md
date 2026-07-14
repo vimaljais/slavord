@@ -57,9 +57,9 @@ Available commands:
 - `/join` connects to the caller's current voice channel, enables listening state, and posts a visible consent notice.
 - `/listen` resumes audio capture and transcription after `/stop`.
 - `/stop` immediately disables listening state without disconnecting.
-- `/leave` destroys the connection and discards in-memory voice-session state.
-- `/status` checks the bot configuration and live sandbox health.
-- `/reset` clears the channel's in-memory state.
+- `/leave` destroys the connection and discards the linked channel's in-memory conversation.
+- `/status` checks service health and reports the number of remembered turns in the current channel.
+- `/forget` immediately clears the current channel's conversation, including while a request is in progress.
 
 The bot requests only View Channels, Send Messages, Attach Files, Connect, and Speak. It does not require Administrator or privileged Gateway intents. Voice transport uses the standard Guilds and Guild Voice States intents.
 
@@ -69,7 +69,7 @@ Run the classification tests without a live orchestrator:
 npm test
 ```
 
-While listening is enabled, the bot subscribes separately to each speaker, ends an utterance after 600 ms of silence, rejects clips shorter than 250 ms, limits clips to 30 seconds, converts Discord's 48 kHz stereo audio to 16 kHz mono WAV, and discards the audio after transcription.
+While listening is enabled, the bot subscribes separately to each speaker, ends an utterance after 600 ms of silence, rejects clips shorter than 250 ms, limits clips to 30 seconds, and converts Discord's 48 kHz stereo audio to 16 kHz mono WAV. The AI runtime first applies frame-based energy VAD on CPU. Speech outside a follow-up window then goes through multilingual `openai/whisper-tiny` on CPU to detect “Mac” or “मैक”; only accepted audio reaches the large GPU Whisper model. Audio is discarded after processing.
 
 ## Speech-to-text runtime
 
@@ -83,6 +83,8 @@ npm run bot
 ```
 
 Join a Discord voice channel and run `/join`. Listening starts immediately. In English, say “Mac, calculate six times seven.” In Hindi, say “मैक, आसमान नीला क्यों है?” Mac answers in the same language and speaks in the voice channel. Voice turns do not post transcripts or responses in the text channel. `/ask` remains text-based.
+
+After Mac completes a response, the same speaker has a 30-second follow-up window and can continue without repeating the wake name. Other speakers still need “Mac” or “मैक”. `/stop`, `/leave`, `/forget`, and expiry close the follow-up window. Configure its duration with `VOICE_FOLLOW_UP_MS`.
 
 Kokoro chooses its phonemizer from the generated response script: Latin-script responses use the English voice and Devanagari responses use the Hindi voice. Whisper's detected language is logged for diagnostics but cannot route English text through Hindi pronunciation when detection is uncertain.
 
@@ -112,6 +114,8 @@ The default hosted model is `meta/llama-3.1-8b-instruct`, with thinking disabled
 
 Mac is a general conversational assistant first. General knowledge, explanations, advice, brainstorming, casual conversation, and questions about programming are answered directly. The sandbox tool is offered to the model only when the user explicitly asks to calculate, run, execute, or test something, which prevents ordinary conversation from being misclassified as code execution.
 
+Mac remembers successful user and assistant turns within each Discord text channel, so `/ask` follow-ups and voice requests from a session joined in that channel share context. Speaker display names distinguish people in a group conversation. Memory is held only in the bot process, never stores raw audio or tool output, and disappears on restart, `/forget`, or `/leave` for the linked voice session. By default it retains at most 20 complete turns and 12,000 characters; tune these bounds with `MEMORY_MAX_TURNS` and `MEMORY_MAX_CHARACTERS`.
+
 Logs are JSON lines and intentionally omit tokens, raw audio, generated code, full transcripts, and model responses. Useful events include `speaker_started`, `utterance_captured`, `transcription_started`, `transcription_completed`, `activation_rejected`, `voice_agent_turn_started`, `speech_synthesis_started`, `speech_stream_ready`, `playback_started`, `playback_completed`, `playback_interrupted`, and `voice_agent_turn_completed`.
 
 For an accepted request, the expected bot log sequence is:
@@ -126,4 +130,4 @@ voice_agent_turn_completed
 
 If speech does not begin with “Mac” or “मैक”, the sequence ends with `activation_rejected`. If the AI runtime is unavailable, it ends with `utterance_pipeline_failed`. `/status` reports sandbox, speech-to-text model/GPU, connection, and listening readiness independently.
 
-Only one bot process may run from this workspace. A second `npm run bot` now exits with the PID of the existing process instead of racing to answer the same Discord interaction. Voice activation uses `VOICE_MIN_CONFIDENCE=0.35` by default; values from `0` to `1` are accepted when tuning for a microphone or room. Clips shorter than `VOICE_MIN_UTTERANCE_MS=600` are discarded before transcription to suppress noise fragments. Rejected activation logs include the relevant measured and configured thresholds. For temporary speech-recognition debugging, set `LOG_TRANSCRIPTS=true`; this adds the recognized text to `transcription_completed`. Leave it false normally so transcripts are not written to logs.
+Only one bot process may run from this workspace. A second `npm run bot` now exits with the PID of the existing process instead of racing to answer the same Discord interaction. Voice activation uses `VOICE_MIN_CONFIDENCE=0.35` by default; values from `0` to `1` are accepted when tuning for a microphone or room. Clips shorter than `VOICE_MIN_UTTERANCE_MS=600` are discarded before activation. CPU VAD defaults to `VOICE_VAD_RMS_THRESHOLD=0.003` with `VOICE_VAD_MIN_SPEECH_MS=120`; wake detection defaults to `WAKE_WORD_MIN_CONFIDENCE=0.20`. Rejected activation logs identify short audio, missing speech, or a missing wake word before GPU transcription. For temporary speech-recognition debugging, set `LOG_TRANSCRIPTS=true`; this adds the recognized text to `transcription_completed`. Leave it false normally so transcripts are not written to logs.
