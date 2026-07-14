@@ -3,6 +3,7 @@ import { loadEnvFile } from "node:process";
 import { ConversationAgent } from "./agent/conversation-agent.ts";
 import { NvidiaNimClient } from "./llm/nvidia-nim-client.ts";
 import { OrchestratorClient, type ExecuteCodeLanguage } from "./orchestrator/client.ts";
+import { TavilySearchClient } from "./search/tavily-client.ts";
 
 try {
   loadEnvFile();
@@ -59,7 +60,10 @@ if (arguments_.command === "health") {
       ? { model: process.env.NVIDIA_NIM_MODEL }
       : {}),
   });
-  const result = await new ConversationAgent(nim, client).run(arguments_.prompt);
+  const webSearch = process.env.TAVILY_API_KEY
+    ? new TavilySearchClient({ apiKey: process.env.TAVILY_API_KEY })
+    : undefined;
+  const result = await new ConversationAgent(nim, client, webSearch).run(arguments_.prompt);
   for (const execution of result.executions) {
     console.log(`\nGenerated ${execution.language} code:\n${execution.code}`);
     console.log(`\nSandbox result:\n${JSON.stringify(execution.outcome, null, 2)}`);

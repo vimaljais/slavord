@@ -4,6 +4,7 @@ import {
   ConversationAgent,
   formatSpokenResponse,
   shouldOfferExecution,
+  shouldOfferWebSearch,
 } from "../src/agent/conversation-agent.ts";
 import type { ChatMessage, ChatTool } from "../src/llm/nvidia-nim-client.ts";
 
@@ -151,4 +152,71 @@ test("offers code execution only for explicit coding intent", () => {
   assert.equal(shouldOfferExecution("Run this in Python"), true);
   assert.equal(shouldOfferExecution("Use JavaScript to compute the total"), true);
   assert.equal(shouldOfferExecution("इसका हिसाब लगाओ"), true);
+});
+
+test("offers web search for freshness-sensitive questions", () => {
+  assert.equal(shouldOfferWebSearch("What is the latest AI news?"), true);
+  assert.equal(shouldOfferWebSearch("Who is the current prime minister?"), true);
+  assert.equal(shouldOfferWebSearch("आज की ताज़ा खबर क्या है?"), true);
+  assert.equal(shouldOfferWebSearch("Why is the sky blue?"), false);
+});
+
+test("searches Tavily and grounds the final response in web evidence", async () => {
+  const offeredTools: ChatTool[][] = [];
+  const responses: Array<ChatMessage & { role: "assistant" }> = [
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{
+        id: "search-1",
+        type: "function",
+        function: {
+          name: "web_search",
+          arguments: JSON.stringify({ query: "latest AI news", topic: "news" }),
+        },
+      }],
+    },
+    { role: "assistant", content: "Reuters reports a new AI release today." },
+  ];
+  const agent = new ConversationAgent(
+    {
+      complete: async (_messages, tools) => {
+        offeredTools.push(tools ?? []);
+        return responses.shift()!;
+      },
+    },
+    { execute: async () => { throw new Error("must not execute"); } },
+    {
+      search: async (input) => ({
+        query: input.query,
+        answer: "A new model launched.",
+        results: [{
+          title: "New AI model launches",
+          url: "https://example.test/news",
+          content: "The model launched today.",
+          publishedDate: "2026-07-14",
+        }],
+      }),
+    },
+  );
+
+  const result = await agent.run("What is the latest AI news?");
+  assert.equal(result.text, "Reuters reports a new AI release today.");
+  assert.deepEqual(offeredTools[0]?.map((tool) => tool.function.name), ["web_search"]);
+});
+
+test("offers web and code tools together when both are needed", async () => {
+  let toolNames: string[] = [];
+  const agent = new ConversationAgent(
+    {
+      complete: async (_messages, tools) => {
+        toolNames = (tools ?? []).map((tool) => tool.function.name);
+        return { role: "assistant", content: "I can compare the current price and calculate it." };
+      },
+    },
+    { execute: async () => { throw new Error("not called"); } },
+    { search: async () => ({ query: "", results: [] }) },
+  );
+  await agent.run("Look up the current gold price and calculate the value of ten grams.");
+  assert.deepEqual(toolNames, ["execute_code", "web_search"]);
 });

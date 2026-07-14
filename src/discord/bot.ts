@@ -18,6 +18,7 @@ import { NvidiaNimClient } from "../llm/nvidia-nim-client.ts";
 import { OrchestratorClient } from "../orchestrator/client.ts";
 import { Logger } from "../logger.ts";
 import { acquireProcessLock } from "../process-lock.ts";
+import { TavilySearchClient } from "../search/tavily-client.ts";
 import { TranscriptionClient } from "../transcription/client.ts";
 import { selectSpeechLanguage, TextToSpeechClient } from "../tts/client.ts";
 import { extractVoiceActivation, isStopSpeakingCommand } from "../voice/activation.ts";
@@ -47,7 +48,10 @@ const orchestrator = new OrchestratorClient({
     : {}),
   ...(maxCodeBytes === undefined ? {} : { maxCodeBytes }),
 });
-const agent = new ConversationAgent(nim, orchestrator);
+const webSearch = process.env.TAVILY_API_KEY
+  ? new TavilySearchClient({ apiKey: process.env.TAVILY_API_KEY })
+  : undefined;
+const agent = new ConversationAgent(nim, orchestrator, webSearch);
 const transcription = new TranscriptionClient({
   ...(process.env.AI_RUNTIME_BASE_URL
     ? { baseUrl: process.env.AI_RUNTIME_BASE_URL }
@@ -340,7 +344,7 @@ async function handleStatus(interaction: ChatInputCommandInteraction): Promise<v
     ? `ready (${speechHealth.model} on ${speechHealth.gpu})`
     : `unavailable (${speechHealth.message})`;
   await interaction.editReply(
-    `Bot: ready\nNVIDIA NIM: configured\nSandbox: ${sandboxStatus}\nSpeech-to-text: ${speechStatus}\nVoice: ${voiceStatus}`,
+    `Bot: ready\nNVIDIA NIM: configured\nWeb search: ${webSearch ? "ready (Tavily)" : "unavailable (set TAVILY_API_KEY)"}\nSandbox: ${sandboxStatus}\nSpeech-to-text: ${speechStatus}\nVoice: ${voiceStatus}`,
   );
 }
 

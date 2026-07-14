@@ -24,6 +24,7 @@ Set `NVIDIA_API_KEY` in your shell or an untracked `.env` file. The application 
 ```dotenv
 NVIDIA_NIM_BASE_URL=https://integrate.api.nvidia.com/v1
 NVIDIA_NIM_MODEL=meta/llama-3.1-8b-instruct
+TAVILY_API_KEY=
 ```
 
 With the Sandbox Orchestrator running, send a text prompt through NVIDIA NIM:
@@ -32,7 +33,9 @@ With the Sandbox Orchestrator running, send a text prompt through NVIDIA NIM:
 npm run cli -- chat --prompt "Use Python to calculate the first 20 Fibonacci numbers and their sum."
 ```
 
-The agent exposes only `execute_code`, validates the generated arguments outside the model, prints generated code and complete sandbox output locally, and limits each stdout/stderr value returned to the model to 16 KiB.
+The agent offers tools according to the request. `execute_code` is available for explicit run, calculate, or test requests. When `TAVILY_API_KEY` is set, freshness-sensitive requests expose `web_search` through the official Tavily SDK for current events, news, weather, prices, scores, schedules, elections, office holders, and releases. Stable questions do not spend search credits, while requests needing both current data and calculation can use both tools.
+
+Web results are limited to five sources with bounded snippets. Mac treats page text as untrusted evidence, compares results when possible, and names source publications and dates without reading raw URLs aloud. Generated tool arguments are validated outside the model, and each stdout/stderr value returned from the sandbox is limited to 16 KiB.
 
 ## Discord bot
 
