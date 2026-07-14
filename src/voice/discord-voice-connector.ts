@@ -10,6 +10,7 @@ import {
   VoiceConnectionStatus,
 } from "@discordjs/voice";
 import { Readable } from "node:stream";
+import { randomUUID } from "node:crypto";
 import type { VoiceBasedChannel } from "discord.js";
 import prism from "prism-media";
 import { Logger } from "../logger.ts";
@@ -22,6 +23,7 @@ const MAX_UTTERANCE_MS = 30_000;
 const MIN_UTTERANCE_MS = 250;
 
 export type CapturedUtterance = {
+  turnId: string;
   guildId: string;
   userId: string;
   wav: Buffer;
@@ -163,22 +165,24 @@ export class DiscordVoiceConnector implements VoiceConnector<VoiceBasedChannel> 
       clearTimeout(maximumTimer);
       activeStreams.delete(userId);
       const { wav, durationMs } = pcm48StereoToWav16Mono(Buffer.concat(chunks));
+      const turnId = randomUUID();
       if (durationMs < MIN_UTTERANCE_MS) {
         this.#log.info("utterance_rejected_short", { guildId, userId, durationMs });
         return;
       }
       this.#log.info("utterance_captured", {
+        turnId,
         guildId,
         userId,
         durationMs,
         wavBytes: wav.length,
       });
-      void this.onUtterance({ guildId, userId, wav, durationMs }).catch((error) => {
+      void this.onUtterance({ turnId, guildId, userId, wav, durationMs }).catch((error) => {
         if (error instanceof DOMException && error.name === "AbortError") {
-          this.#log.info("utterance_pipeline_cancelled", { guildId, userId });
+          this.#log.info("utterance_pipeline_cancelled", { turnId, guildId, userId });
           return;
         }
-        this.#log.error("utterance_pipeline_failed", error, { guildId, userId });
+        this.#log.error("utterance_pipeline_failed", error, { turnId, guildId, userId });
       });
     };
     decoder.once("end", complete);

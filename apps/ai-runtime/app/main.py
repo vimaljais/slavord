@@ -178,6 +178,7 @@ async def transcribe(
     request: Request,
     x_session_id: str = Header(...),
     x_discord_user_id: str = Header(...),
+    x_turn_id: str | None = Header(None),
 ) -> TranscriptionResponse:
     body = await request.body()
     audio = read_audio(body)
@@ -186,6 +187,7 @@ async def transcribe(
     started = time.perf_counter()
     log(
         "transcription_started",
+        turnId=x_turn_id,
         sessionId=x_session_id,
         userId=x_discord_user_id,
         durationMs=duration_ms,
@@ -195,6 +197,7 @@ async def transcribe(
         text, confidence, language = await asyncio.to_thread(run_inference, audio)
     log(
         "transcription_completed",
+        turnId=x_turn_id,
         sessionId=x_session_id,
         userId=x_discord_user_id,
         durationMs=duration_ms,
@@ -217,6 +220,7 @@ async def voice_activation(
     x_session_id: str = Header(...),
     x_discord_user_id: str = Header(...),
     x_wake_word_required: bool = Header(True),
+    x_turn_id: str | None = Header(None),
 ) -> VoiceActivationResponse:
     body = await request.body()
     audio = read_audio(body)
@@ -233,6 +237,7 @@ async def voice_activation(
         wake_word_detected = confidence >= WAKE_WORD_MIN_CONFIDENCE and has_wake_word(wake_text)
     log(
         "voice_activation_completed",
+        turnId=x_turn_id,
         sessionId=x_session_id,
         userId=x_discord_user_id,
         durationMs=duration_ms,

@@ -24,7 +24,7 @@ import { OrchestratorClient } from "../orchestrator/client.ts";
 import { Logger } from "../logger.ts";
 import { acquireProcessLock } from "../process-lock.ts";
 import { TavilySearchClient } from "../search/tavily-client.ts";
-import { TranscriptionClient } from "../transcription/client.ts";
+import { TranscriptionClient, type TranscriptionResult } from "../transcription/client.ts";
 import {
   selectSpeechLanguage,
   TextToSpeechClient,
@@ -39,6 +39,7 @@ import {
   isUtteranceLongEnough,
 } from "../voice/activation.ts";
 import { DiscordVoiceConnector, type CapturedUtterance } from "../voice/discord-voice-connector.ts";
+import { VoiceAdmissionController } from "../voice/admission.ts";
 import { VoiceFollowUpTracker } from "../voice/follow-up.ts";
 import { VoiceSessionManager } from "../voice/session-manager.ts";
 import { createExecutionAttachments, splitDiscordMessage } from "./response.ts";
@@ -83,6 +84,7 @@ const memoryMaxCharacters = optionalPositiveInteger("MEMORY_MAX_CHARACTERS");
 const botUsername = "mac";
 const activeChannels = new Set<string>();
 const turns = new TurnController();
+const voiceAdmission = new VoiceAdmissionController();
 const memory = new ConversationMemoryStore({
   ...(memoryMaxTurns === undefined ? {} : { maxTurns: memoryMaxTurns }),
   ...(memoryMaxCharacters === undefined ? {} : { maxCharacters: memoryMaxCharacters }),
@@ -219,6 +221,7 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
       return;
     }
     log.info("activation_rejected", {
+      turnId: utterance.turnId,
       guildId: utterance.guildId,
       userId: utterance.userId,
       reason: "utterance_too_short",
@@ -235,6 +238,7 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
 
   if (activeChannels.has(key)) {
     log.info("activation_rejected", {
+      turnId: utterance.turnId,
       guildId: utterance.guildId,
       userId: utterance.userId,
       reason: "agent_busy",
@@ -242,50 +246,72 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     return;
   }
 
-  const wakeWordRequired = !followUpActive;
-  log.info("voice_activation_started", {
-    guildId: utterance.guildId,
-    userId: utterance.userId,
-    wakeWordRequired,
-  });
-  const activation = await transcription.detectActivation({
-    wav: utterance.wav,
-    sessionId: utterance.guildId,
-    userId: utterance.userId,
-    requireWakeWord: wakeWordRequired,
-  });
-  log.info("voice_activation_completed", {
-    guildId: utterance.guildId,
-    userId: utterance.userId,
-    speechDetected: activation.speechDetected,
-    wakeWordDetected: activation.wakeWordDetected,
-    confidence: activation.confidence,
-    followUpActive,
-  });
-  if (!activation.speechDetected || (wakeWordRequired && !activation.wakeWordDetected)) {
+  const admission = voiceAdmission.tryAcquire(utterance.guildId);
+  if (!admission) {
     log.info("activation_rejected", {
+      turnId: utterance.turnId,
       guildId: utterance.guildId,
       userId: utterance.userId,
-      reason: activation.speechDetected ? "wake_word_not_detected" : "no_speech_detected",
+      reason: "gpu_busy",
     });
     return;
   }
 
-  const transcript = activation.text && activation.language
-    ? {
-        text: activation.text,
-        language: activation.language,
-        confidence: activation.confidence,
-        durationMs: activation.durationMs,
-      }
-    : await transcribeUtterance(utterance);
+  const wakeWordRequired = !followUpActive;
+  let transcript: TranscriptionResult;
+  let reusedActivation = false;
+  try {
+    log.info("voice_activation_started", {
+      turnId: utterance.turnId,
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      wakeWordRequired,
+    });
+    const activation = await transcription.detectActivation({
+      wav: utterance.wav,
+      sessionId: utterance.guildId,
+      userId: utterance.userId,
+      turnId: utterance.turnId,
+      requireWakeWord: wakeWordRequired,
+    });
+    log.info("voice_activation_completed", {
+      turnId: utterance.turnId,
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      speechDetected: activation.speechDetected,
+      wakeWordDetected: activation.wakeWordDetected,
+      confidence: activation.confidence,
+      followUpActive,
+    });
+    if (!activation.speechDetected || (wakeWordRequired && !activation.wakeWordDetected)) {
+      log.info("activation_rejected", {
+        turnId: utterance.turnId,
+        guildId: utterance.guildId,
+        userId: utterance.userId,
+        reason: activation.speechDetected ? "wake_word_not_detected" : "no_speech_detected",
+      });
+      return;
+    }
+    transcript = activation.text && activation.language
+      ? {
+          text: activation.text,
+          language: activation.language,
+          confidence: activation.confidence,
+          durationMs: activation.durationMs,
+        }
+      : await transcribeUtterance(utterance);
+    reusedActivation = Boolean(activation.text);
+  } finally {
+    admission.release();
+  }
   log.info("transcription_completed", {
+    turnId: utterance.turnId,
     guildId: utterance.guildId,
     userId: utterance.userId,
     language: transcript.language,
     confidence: transcript.confidence,
     textLength: transcript.text.length,
-    reusedActivation: Boolean(activation.text),
+    reusedActivation,
     ...(process.env.LOG_TRANSCRIPTS === "true" ? { transcript: transcript.text } : {}),
   });
   if (!isPlausibleTranscript(transcript.text, utterance.durationMs)) {
@@ -389,6 +415,7 @@ async function handleShortControlUtterance(
     wav: utterance.wav,
     sessionId: utterance.guildId,
     userId: utterance.userId,
+    turnId: utterance.turnId,
     requireWakeWord: false,
   });
   if (!activation.speechDetected) {
@@ -432,6 +459,7 @@ async function handleShortControlUtterance(
     return;
   }
   log.info("activation_rejected", {
+    turnId: utterance.turnId,
     guildId: utterance.guildId,
     userId: utterance.userId,
     reason: "short_control_not_detected",
@@ -449,6 +477,7 @@ async function transcribeUtterance(utterance: CapturedUtterance) {
     wav: utterance.wav,
     sessionId: utterance.guildId,
     userId: utterance.userId,
+    turnId: utterance.turnId,
   });
 }
 

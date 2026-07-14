@@ -23,12 +23,14 @@ test("sends WAV audio with session and Discord user headers", async () => {
     wav: Buffer.from("wav"),
     sessionId: "session-1",
     userId: "user-1",
+    turnId: "turn-1",
   });
   assert.equal(requestUrl, "http://ai-runtime.test/v1/transcriptions");
   const headers = new Headers(requestInit?.headers);
   assert.equal(headers.get("Content-Type"), "audio/wav");
   assert.equal(headers.get("X-Session-ID"), "session-1");
   assert.equal(headers.get("X-Discord-User-ID"), "user-1");
+  assert.equal(headers.get("X-Turn-ID"), "turn-1");
   assert.equal(result.confidence, 0.94);
 });
 
@@ -63,12 +65,14 @@ test("requests CPU voice activation before full transcription", async () => {
     wav: Buffer.from("wav"),
     sessionId: "session-1",
     userId: "user-1",
+    turnId: "turn-2",
     requireWakeWord: true,
   });
 
   assert.equal(requestUrl, "http://ai-runtime.test/v1/voice-activation");
   const headers = new Headers(requestInit?.headers);
   assert.equal(headers.get("X-Wake-Word-Required"), "true");
+  assert.equal(headers.get("X-Turn-ID"), "turn-2");
   assert.equal(result.wakeWordDetected, true);
 });
 

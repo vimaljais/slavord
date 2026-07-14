@@ -61,6 +61,7 @@ export class TranscriptionClient {
     wav: Buffer;
     sessionId: string;
     userId: string;
+    turnId?: string;
     signal?: AbortSignal;
   }): Promise<TranscriptionResult> {
     const response = await this.#fetch(`${this.#baseUrl}/v1/transcriptions`, {
@@ -69,6 +70,7 @@ export class TranscriptionClient {
         "Content-Type": "audio/wav",
         "X-Session-ID": input.sessionId,
         "X-Discord-User-ID": input.userId,
+        ...(input.turnId ? { "X-Turn-ID": input.turnId } : {}),
       },
       body: new Uint8Array(input.wav),
       signal: requestSignal(input.signal, this.#timeoutMs),
@@ -84,6 +86,7 @@ export class TranscriptionClient {
     sessionId: string;
     userId: string;
     requireWakeWord: boolean;
+    turnId?: string;
     signal?: AbortSignal;
   }): Promise<VoiceActivationResult> {
     const response = await this.#fetch(`${this.#baseUrl}/v1/voice-activation`, {
@@ -93,6 +96,7 @@ export class TranscriptionClient {
         "X-Session-ID": input.sessionId,
         "X-Discord-User-ID": input.userId,
         "X-Wake-Word-Required": String(input.requireWakeWord),
+        ...(input.turnId ? { "X-Turn-ID": input.turnId } : {}),
       },
       body: new Uint8Array(input.wav),
       signal: requestSignal(input.signal, this.#timeoutMs),
