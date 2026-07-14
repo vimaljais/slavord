@@ -36,4 +36,7 @@ test("selects speech language from the response script", () => {
   assert.equal(selectSpeechLanguage("Hello there"), "en");
   assert.equal(selectSpeechLanguage("नमस्ते"), "hi");
   assert.equal(selectSpeechLanguage("Namaste"), "en");
+  assert.equal(selectSpeechLanguage("Aap bilkul sahi hain.", "hi"), "hi");
+  assert.equal(selectSpeechLanguage("The answer is forty two.", "en"), "en");
+  assert.equal(selectSpeechLanguage("गलत भाषा", "en"), "en");
 });

@@ -18,6 +18,11 @@ export type ChatTool = {
   };
 };
 
+export type ChatToolChoice = "auto" | {
+  type: "function";
+  function: { name: string };
+};
+
 export type NvidiaNimClientOptions = {
   apiKey: string;
   model?: string;
@@ -44,7 +49,11 @@ export class NvidiaNimClient {
     this.#fetch = options.fetch ?? globalThis.fetch;
   }
 
-  async complete(messages: ChatMessage[], tools?: ChatTool[]): Promise<ChatMessage & { role: "assistant" }> {
+  async complete(
+    messages: ChatMessage[],
+    tools?: ChatTool[],
+    toolChoice: ChatToolChoice = "auto",
+  ): Promise<ChatMessage & { role: "assistant" }> {
     const response = await this.#fetch(`${this.#baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
@@ -60,7 +69,7 @@ export class NvidiaNimClient {
         top_p: 0.7,
         stream: false,
         chat_template_kwargs: { enable_thinking: false },
-        ...(tools ? { tools, tool_choice: "auto" } : {}),
+        ...(tools ? { tools, tool_choice: toolChoice } : {}),
       }),
     });
 

@@ -27,6 +27,24 @@ test("answers directly without executing code", async () => {
   assert.equal(offeredTools, undefined);
 });
 
+test("grounds voice response language and uses a relaxed style", async () => {
+  let systemMessage = "";
+  const agent = new ConversationAgent(
+    {
+      complete: async (messages) => {
+        systemMessage = messages[0]?.content ?? "";
+        return { role: "assistant", content: "Yeah, that's the whole idea." };
+      },
+    },
+    { execute: async () => { throw new Error("must not execute"); } },
+  );
+
+  await agent.run("What's the idea?", "en");
+  assert.match(systemMessage, /speech was detected as English/);
+  assert.match(systemMessage, /chill, warm friend/);
+  assert.match(systemMessage, /Avoid customer-service phrases/);
+});
+
 test("executes a NIM tool call and returns the grounded final answer", async () => {
   const requests: ChatMessage[][] = [];
   const responses: Array<ChatMessage & { role: "assistant" }> = [
@@ -158,11 +176,15 @@ test("offers web search for freshness-sensitive questions", () => {
   assert.equal(shouldOfferWebSearch("What is the latest AI news?"), true);
   assert.equal(shouldOfferWebSearch("Who is the current prime minister?"), true);
   assert.equal(shouldOfferWebSearch("आज की ताज़ा खबर क्या है?"), true);
+  assert.equal(shouldOfferWebSearch("What's the newest stable Node version?"), true);
+  assert.equal(shouldOfferWebSearch("Is the service available right now?"), true);
+  assert.equal(shouldOfferWebSearch("इस महीने बाजार की दर क्या है?"), true);
   assert.equal(shouldOfferWebSearch("Why is the sky blue?"), false);
 });
 
 test("searches Tavily and grounds the final response in web evidence", async () => {
   const offeredTools: ChatTool[][] = [];
+  const toolChoices: unknown[] = [];
   const responses: Array<ChatMessage & { role: "assistant" }> = [
     {
       role: "assistant",
@@ -180,8 +202,9 @@ test("searches Tavily and grounds the final response in web evidence", async () 
   ];
   const agent = new ConversationAgent(
     {
-      complete: async (_messages, tools) => {
+      complete: async (_messages, tools, toolChoice) => {
         offeredTools.push(tools ?? []);
+        toolChoices.push(toolChoice);
         return responses.shift()!;
       },
     },
@@ -203,20 +226,73 @@ test("searches Tavily and grounds the final response in web evidence", async () 
   const result = await agent.run("What is the latest AI news?");
   assert.equal(result.text, "Reuters reports a new AI release today.");
   assert.deepEqual(offeredTools[0]?.map((tool) => tool.function.name), ["web_search"]);
+  assert.deepEqual(toolChoices[0], {
+    type: "function",
+    function: { name: "web_search" },
+  });
+  assert.equal(toolChoices[1], "auto");
 });
 
-test("offers web and code tools together when both are needed", async () => {
-  let toolNames: string[] = [];
+test("rejects a current answer that bypasses web search", async () => {
   const agent = new ConversationAgent(
-    {
-      complete: async (_messages, tools) => {
-        toolNames = (tools ?? []).map((tool) => tool.function.name);
-        return { role: "assistant", content: "I can compare the current price and calculate it." };
-      },
-    },
+    { complete: async () => ({ role: "assistant", content: "I remember the answer." }) },
     { execute: async () => { throw new Error("not called"); } },
     { search: async () => ({ query: "", results: [] }) },
   );
+  await assert.rejects(
+    () => agent.run("Who is the current president?"),
+    /did not use web_search/,
+  );
+});
+
+test("requires Tavily configuration for current questions", async () => {
+  let completionCalled = false;
+  const agent = new ConversationAgent(
+    {
+      complete: async () => {
+        completionCalled = true;
+        return { role: "assistant", content: "Stale answer." };
+      },
+    },
+    { execute: async () => { throw new Error("not called"); } },
+  );
+  await assert.rejects(
+    () => agent.run("What's happening today?"),
+    /requires web search.*TAVILY_API_KEY/i,
+  );
+  assert.equal(completionCalled, false);
+});
+
+test("offers web and code tools together when both are needed", async () => {
+  const offeredToolNames: string[][] = [];
+  let completion = 0;
+  const agent = new ConversationAgent(
+    {
+      complete: async (_messages, tools) => {
+        offeredToolNames.push((tools ?? []).map((tool) => tool.function.name));
+        completion += 1;
+        return completion === 1
+          ? {
+              role: "assistant",
+              content: null,
+              tool_calls: [{
+                id: "search-1",
+                type: "function",
+                function: {
+                  name: "web_search",
+                  arguments: JSON.stringify({ query: "current gold price", topic: "general" }),
+                },
+              }],
+            }
+          : { role: "assistant", content: "Ten grams is worth the current calculated amount." };
+      },
+    },
+    { execute: async () => { throw new Error("not called"); } },
+    { search: async (input) => ({ query: input.query, results: [] }) },
+  );
   await agent.run("Look up the current gold price and calculate the value of ten grams.");
-  assert.deepEqual(toolNames, ["execute_code", "web_search"]);
+  assert.deepEqual(offeredToolNames, [
+    ["execute_code", "web_search"],
+    ["execute_code", "web_search"],
+  ]);
 });

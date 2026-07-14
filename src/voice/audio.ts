@@ -60,7 +60,17 @@ export function wavPcm16MonoToPcm48Stereo(wav: Buffer): Buffer {
     throw new Error("TTS WAV is missing format or audio data.");
   }
 
+  return pcm16MonoToPcm48Stereo(pcm, sampleRate);
+}
+
+export function pcm16MonoToPcm48Stereo(pcm: Buffer, sampleRate: number): Buffer {
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0) {
+    throw new Error("TTS PCM sample rate must be a positive integer.");
+  }
   const inputFrames = Math.floor(pcm.length / BYTES_PER_SAMPLE);
+  if (inputFrames === 0) {
+    return Buffer.alloc(0);
+  }
   const outputFrames = Math.round(inputFrames * INPUT_SAMPLE_RATE / sampleRate);
   const stereo = Buffer.allocUnsafe(outputFrames * INPUT_CHANNELS * BYTES_PER_SAMPLE);
   for (let outputFrame = 0; outputFrame < outputFrames; outputFrame += 1) {

@@ -1,3 +1,5 @@
+import { wavPcm16MonoToPcm48Stereo } from "../voice/audio.ts";
+
 export type TextToSpeechClientOptions = {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
@@ -6,11 +8,28 @@ export type TextToSpeechClientOptions = {
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8100";
 
-export function selectSpeechLanguage(text: string): "en" | "hi" {
-  return /[\u0900-\u097f]/u.test(text) ? "hi" : "en";
+export type SpeechLanguage = "en" | "hi";
+
+export type SpeechSynthesizer = {
+  readonly provider: string;
+  synthesizeDiscordPcm(text: string, language: SpeechLanguage): Promise<AsyncIterable<Buffer>>;
+};
+
+export function selectSpeechLanguage(text: string, inputLanguage?: string): SpeechLanguage {
+  if (inputLanguage?.toLowerCase().startsWith("en")) {
+    return "en";
+  }
+  if (inputLanguage?.toLowerCase().startsWith("hi")) {
+    return "hi";
+  }
+  if (/[\u0900-\u097f]/u.test(text)) {
+    return "hi";
+  }
+  return "en";
 }
 
 export class TextToSpeechClient {
+  readonly provider = "kokoro";
   readonly #baseUrl: string;
   readonly #fetch: typeof globalThis.fetch;
   readonly #timeoutMs: number;
@@ -42,5 +61,15 @@ export class TextToSpeechClient {
       throw new Error("Speech service returned invalid WAV audio.");
     }
     return wav;
+  }
+
+  async synthesizeDiscordPcm(
+    text: string,
+    language: SpeechLanguage,
+  ): Promise<AsyncIterable<Buffer>> {
+    const pcm = wavPcm16MonoToPcm48Stereo(await this.synthesize(text, language));
+    return (async function* () {
+      yield pcm;
+    })();
   }
 }

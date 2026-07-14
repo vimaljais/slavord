@@ -20,9 +20,17 @@ import { Logger } from "../logger.ts";
 import { acquireProcessLock } from "../process-lock.ts";
 import { TavilySearchClient } from "../search/tavily-client.ts";
 import { TranscriptionClient } from "../transcription/client.ts";
-import { selectSpeechLanguage, TextToSpeechClient } from "../tts/client.ts";
-import { extractVoiceActivation, isStopSpeakingCommand } from "../voice/activation.ts";
-import { wavPcm16MonoToPcm48Stereo } from "../voice/audio.ts";
+import {
+  selectSpeechLanguage,
+  TextToSpeechClient,
+  type SpeechSynthesizer,
+} from "../tts/client.ts";
+import { MagpieTtsClient } from "../tts/magpie-client.ts";
+import {
+  extractVoiceActivation,
+  isPlausibleTranscript,
+  isStopSpeakingCommand,
+} from "../voice/activation.ts";
 import { DiscordVoiceConnector, type CapturedUtterance } from "../voice/discord-voice-connector.ts";
 import { VoiceSessionManager } from "../voice/session-manager.ts";
 import { createExecutionAttachments, splitDiscordMessage } from "./response.ts";
@@ -57,15 +65,10 @@ const transcription = new TranscriptionClient({
     ? { baseUrl: process.env.AI_RUNTIME_BASE_URL }
     : {}),
 });
-const tts = new TextToSpeechClient({
-  ...(process.env.TTS_BASE_URL
-    ? { baseUrl: process.env.TTS_BASE_URL }
-    : process.env.AI_RUNTIME_BASE_URL
-      ? { baseUrl: process.env.AI_RUNTIME_BASE_URL }
-      : {}),
-});
+const tts: SpeechSynthesizer = createSpeechSynthesizer();
 const log = new Logger("discord-bot");
 const voiceMinConfidence = optionalNumberInRange("VOICE_MIN_CONFIDENCE", 0, 1) ?? 0.35;
+const voiceMinUtteranceMs = optionalPositiveInteger("VOICE_MIN_UTTERANCE_MS") ?? 600;
 const botUsername = "mac";
 const activeChannels = new Set<string>();
 const voiceSessions = new VoiceSessionManager(
@@ -164,6 +167,16 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     });
     return;
   }
+  if (utterance.durationMs < voiceMinUtteranceMs) {
+    log.info("activation_rejected", {
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      reason: "utterance_too_short",
+      durationMs: utterance.durationMs,
+      thresholdMs: voiceMinUtteranceMs,
+    });
+    return;
+  }
   const user = await client.users.fetch(utterance.userId);
   if (user.bot) {
     log.info("utterance_discarded_bot", { userId: utterance.userId });
@@ -188,6 +201,16 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     textLength: transcript.text.length,
     ...(process.env.LOG_TRANSCRIPTS === "true" ? { transcript: transcript.text } : {}),
   });
+  if (!isPlausibleTranscript(transcript.text, utterance.durationMs)) {
+    log.info("activation_rejected", {
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      reason: "implausible_transcript_rate",
+      durationMs: utterance.durationMs,
+      textLength: transcript.text.length,
+    });
+    return;
+  }
 
   if (transcript.confidence >= voiceMinConfidence &&
       voiceSessions.isSpeaking(utterance.guildId) &&
@@ -217,7 +240,7 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
 
   log.info("voice_agent_turn_started", { guildId: utterance.guildId, userId: utterance.userId });
   const agentStarted = performance.now();
-  const result = await agent.run(prompt);
+  const result = await agent.run(prompt, transcript.language);
   log.info("voice_agent_response_ready", {
     guildId: utterance.guildId,
     userId: utterance.userId,
@@ -225,13 +248,12 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     textLength: result.text.length,
   });
   log.info("speech_synthesis_started", { guildId: utterance.guildId, textLength: result.text.length });
-  const speechLanguage = selectSpeechLanguage(result.text);
-  const wav = await tts.synthesize(result.text, speechLanguage);
-  const pcm = wavPcm16MonoToPcm48Stereo(wav);
-  log.info("speech_synthesis_completed", {
+  const speechLanguage = selectSpeechLanguage(result.text, transcript.language);
+  const pcm = await tts.synthesizeDiscordPcm(result.text, speechLanguage);
+  log.info("speech_stream_ready", {
     guildId: utterance.guildId,
     language: speechLanguage,
-    audioBytes: pcm.length,
+    provider: tts.provider,
   });
   if (await voiceSessions.speak(utterance.guildId, pcm) === "not_connected") {
     log.info("voice_response_discarded", { guildId: utterance.guildId, reason: "disconnected" });
@@ -241,6 +263,36 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     guildId: utterance.guildId,
     userId: utterance.userId,
     executions: result.executions.length,
+  });
+}
+
+function createSpeechSynthesizer(): SpeechSynthesizer {
+  const provider = process.env.TTS_PROVIDER?.toLowerCase() ?? "kokoro";
+  if (provider === "magpie") {
+    const baseUrl = process.env.MAGPIE_TTS_BASE_URL;
+    if (!baseUrl) {
+      throw new Error("Set MAGPIE_TTS_BASE_URL when TTS_PROVIDER=magpie.");
+    }
+    return new MagpieTtsClient({
+      baseUrl,
+      ...(process.env.MAGPIE_TTS_API_KEY ? { apiKey: process.env.MAGPIE_TTS_API_KEY } : {}),
+      ...(process.env.MAGPIE_ENGLISH_VOICE
+        ? { englishVoice: process.env.MAGPIE_ENGLISH_VOICE }
+        : {}),
+      ...(process.env.MAGPIE_HINDI_VOICE
+        ? { hindiVoice: process.env.MAGPIE_HINDI_VOICE }
+        : {}),
+    });
+  }
+  if (provider !== "kokoro") {
+    throw new Error(`Unsupported TTS_PROVIDER: ${provider}`);
+  }
+  return new TextToSpeechClient({
+    ...(process.env.TTS_BASE_URL
+      ? { baseUrl: process.env.TTS_BASE_URL }
+      : process.env.AI_RUNTIME_BASE_URL
+        ? { baseUrl: process.env.AI_RUNTIME_BASE_URL }
+        : {}),
   });
 }
 
@@ -344,7 +396,7 @@ async function handleStatus(interaction: ChatInputCommandInteraction): Promise<v
     ? `ready (${speechHealth.model} on ${speechHealth.gpu})`
     : `unavailable (${speechHealth.message})`;
   await interaction.editReply(
-    `Bot: ready\nNVIDIA NIM: configured\nWeb search: ${webSearch ? "ready (Tavily)" : "unavailable (set TAVILY_API_KEY)"}\nSandbox: ${sandboxStatus}\nSpeech-to-text: ${speechStatus}\nVoice: ${voiceStatus}`,
+    `Bot: ready\nNVIDIA NIM: configured\nWeb search: ${webSearch ? "ready (Tavily)" : "unavailable (set TAVILY_API_KEY)"}\nSandbox: ${sandboxStatus}\nSpeech-to-text: ${speechStatus}\nText-to-speech: ${tts.provider}\nVoice: ${voiceStatus}`,
   );
 }
 

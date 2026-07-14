@@ -10,7 +10,7 @@ export type VoiceConnectionHandle = {
   destroy(): void;
   isSpeaking(): boolean;
   onDestroyed(listener: () => void): void;
-  speak(pcm: Buffer): Promise<void>;
+  speak(pcm: Buffer | AsyncIterable<Buffer>): Promise<void>;
   stopSpeaking(): void;
   setListening(listening: boolean): void;
 };
@@ -100,7 +100,10 @@ export class VoiceSessionManager<Channel> {
     return "stopped";
   }
 
-  async speak(guildId: string, pcm: Buffer): Promise<"spoken" | "not_connected"> {
+  async speak(
+    guildId: string,
+    pcm: Buffer | AsyncIterable<Buffer>,
+  ): Promise<"spoken" | "not_connected"> {
     if (!this.#active || this.#active.session.guildId !== guildId) {
       return "not_connected";
     }

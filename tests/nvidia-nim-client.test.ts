@@ -38,6 +38,30 @@ test("calls the hosted NVIDIA NIM OpenAI-compatible endpoint", async () => {
   assert.equal(body.tool_choice, "auto");
 });
 
+test("forces a specific NIM tool when requested", async () => {
+  let body: Record<string, unknown> = {};
+  const client = new NvidiaNimClient({
+    apiKey: "test-key",
+    fetch: async (_input, init) => {
+      body = JSON.parse(String(init?.body));
+      return Response.json({ choices: [{ message: { role: "assistant", content: "" } }] });
+    },
+  });
+  const tools: ChatTool[] = [{
+    type: "function",
+    function: { name: "web_search", description: "Search", parameters: { type: "object" } },
+  }];
+  await client.complete(
+    [{ role: "user", content: "latest news" }],
+    tools,
+    { type: "function", function: { name: "web_search" } },
+  );
+  assert.deepEqual(body.tool_choice, {
+    type: "function",
+    function: { name: "web_search" },
+  });
+});
+
 test("does not allow a NIM client without an API key", () => {
   assert.throws(() => new NvidiaNimClient({ apiKey: "" }), /NVIDIA_API_KEY is required/);
 });

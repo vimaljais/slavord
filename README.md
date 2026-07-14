@@ -82,7 +82,7 @@ npm run ai-runtime
 npm run bot
 ```
 
-Join a Discord voice channel and run `/join`. Listening starts immediately. In English, say “Mac, calculate six times seven.” In Hindi, say “मैक, आसमान नीला क्यों है?” Mac answers in the same language using local Kokoro voices and speaks in the voice channel. Voice turns do not post transcripts or responses in the text channel. `/ask` remains text-based.
+Join a Discord voice channel and run `/join`. Listening starts immediately. In English, say “Mac, calculate six times seven.” In Hindi, say “मैक, आसमान नीला क्यों है?” Mac answers in the same language and speaks in the voice channel. Voice turns do not post transcripts or responses in the text channel. `/ask` remains text-based.
 
 Kokoro chooses its phonemizer from the generated response script: Latin-script responses use the English voice and Devanagari responses use the Hindi voice. Whisper's detected language is logged for diagnostics but cannot route English text through Hindi pronunciation when detection is uncertain.
 
@@ -94,13 +94,25 @@ apps/ai-runtime/.venv/bin/pip install -r apps/ai-runtime/requirements.txt
 
 Set `KOKORO_ENGLISH_VOICE`, `KOKORO_HINDI_VOICE`, or `KOKORO_SPEED` to tune speech. Other bundled Hindi choices include `hf_beta`, `hm_omega`, and `hm_psi`. `TTS_BASE_URL` defaults to `AI_RUNTIME_BASE_URL`. Speech is converted in-process to Discord's 48 kHz stereo PCM, so FFmpeg is not required.
 
+Kokoro remains the default and offline fallback. To use a reachable NVIDIA Magpie TTS NIM instead, configure:
+
+```dotenv
+TTS_PROVIDER=magpie
+MAGPIE_TTS_BASE_URL=http://your-magpie-host:9000
+MAGPIE_TTS_API_KEY=
+MAGPIE_ENGLISH_VOICE=Magpie-Multilingual.EN-US.Aria
+MAGPIE_HINDI_VOICE=Magpie-Multilingual.HI-IN.Sofia
+```
+
+Magpie uses the documented `/v1/audio/synthesize_online` endpoint. Audio starts playing while PCM chunks are still arriving, and stop commands cancel Discord playback without waiting for the full response. Neutral speech is the default; obvious positive or sensitive wording selects restrained Happy or Calm voice variants. A self-hosted Speech NIM requires a supported NVIDIA GPU, so this AMD/ROCm machine must use Kokoro locally or point `MAGPIE_TTS_BASE_URL` at a remote Magpie deployment.
+
 Spoken answers are limited to two sentences and 260 characters. Broad questions receive the key point first instead of a long monologue. During playback, ordinary microphone activity is captured but does not stop Mac by itself. Say “stop”, “stop speaking”, or “Mac, stop” in English; say “रुको”, “चुप”, or “मैक, बोलना बंद करो” in Hindi. A new valid request beginning with “Mac” or “मैक” also interrupts the current answer after transcription.
 
 The default hosted model is `meta/llama-3.1-8b-instruct`, with thinking disabled and a 512-token generation limit. In a local API Catalog benchmark it returned a short answer in about 0.37 seconds and a valid `execute_code` tool call in about 0.44 seconds. The previously configured `z-ai/glm-5.2` took about 1.73 and 3.28 seconds respectively. Actual latency still depends on NVIDIA queueing, transcription length, and whether sandbox execution is requested.
 
 Mac is a general conversational assistant first. General knowledge, explanations, advice, brainstorming, casual conversation, and questions about programming are answered directly. The sandbox tool is offered to the model only when the user explicitly asks to calculate, run, execute, or test something, which prevents ordinary conversation from being misclassified as code execution.
 
-Logs are JSON lines and intentionally omit tokens, raw audio, generated code, full transcripts, and model responses. Useful events include `speaker_started`, `utterance_captured`, `transcription_started`, `transcription_completed`, `activation_rejected`, `voice_agent_turn_started`, `speech_synthesis_started`, `speech_synthesis_completed`, `playback_started`, `playback_completed`, `playback_interrupted`, and `voice_agent_turn_completed`.
+Logs are JSON lines and intentionally omit tokens, raw audio, generated code, full transcripts, and model responses. Useful events include `speaker_started`, `utterance_captured`, `transcription_started`, `transcription_completed`, `activation_rejected`, `voice_agent_turn_started`, `speech_synthesis_started`, `speech_stream_ready`, `playback_started`, `playback_completed`, `playback_interrupted`, and `voice_agent_turn_completed`.
 
 For an accepted request, the expected bot log sequence is:
 
@@ -108,10 +120,10 @@ For an accepted request, the expected bot log sequence is:
 command_received -> connection_start -> connection_ready -> listening_changed
 speaker_started -> utterance_captured -> transcription_started
 transcription_completed -> voice_agent_turn_started -> speech_synthesis_started
-speech_synthesis_completed -> playback_started -> playback_completed
+speech_stream_ready -> playback_started -> playback_completed
 voice_agent_turn_completed
 ```
 
 If speech does not begin with “Mac” or “मैक”, the sequence ends with `activation_rejected`. If the AI runtime is unavailable, it ends with `utterance_pipeline_failed`. `/status` reports sandbox, speech-to-text model/GPU, connection, and listening readiness independently.
 
-Only one bot process may run from this workspace. A second `npm run bot` now exits with the PID of the existing process instead of racing to answer the same Discord interaction. Voice activation uses `VOICE_MIN_CONFIDENCE=0.35` by default; values from `0` to `1` are accepted when tuning for a microphone or room. Rejected activation logs include both the measured confidence and configured threshold. For temporary speech-recognition debugging, set `LOG_TRANSCRIPTS=true`; this adds the recognized text to `transcription_completed`. Leave it false normally so transcripts are not written to logs.
+Only one bot process may run from this workspace. A second `npm run bot` now exits with the PID of the existing process instead of racing to answer the same Discord interaction. Voice activation uses `VOICE_MIN_CONFIDENCE=0.35` by default; values from `0` to `1` are accepted when tuning for a microphone or room. Clips shorter than `VOICE_MIN_UTTERANCE_MS=600` are discarded before transcription to suppress noise fragments. Rejected activation logs include the relevant measured and configured thresholds. For temporary speech-recognition debugging, set `LOG_TRANSCRIPTS=true`; this adds the recognized text to `transcription_completed`. Leave it false normally so transcripts are not written to logs.

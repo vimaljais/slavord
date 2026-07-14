@@ -44,6 +44,13 @@ export class DiscordVoiceConnector implements VoiceConnector<VoiceBasedChannel> 
       selfDeaf: false,
       selfMute: false,
     });
+    connection.on("error", (error) => {
+      this.#log.error("connection_error", error, {
+        guildId: channel.guild.id,
+        voiceChannelId: channel.id,
+        status: connection.state.status,
+      });
+    });
 
     try {
       await entersState(connection, VoiceConnectionStatus.Ready, CONNECTION_TIMEOUT_MS);
@@ -88,12 +95,26 @@ export class DiscordVoiceConnector implements VoiceConnector<VoiceBasedChannel> 
       },
       isSpeaking: () => player.state.status !== AudioPlayerStatus.Idle,
       speak: async (pcm) => {
-        const durationMs = Math.round(pcm.length / (48_000 * 2 * 2) * 1_000);
-        const resource = createAudioResource(Readable.from(pcm), { inputType: StreamType.Raw });
-        this.#log.info("playback_started", { guildId: channel.guild.id, durationMs });
+        const durationMs = Buffer.isBuffer(pcm)
+          ? Math.round(pcm.length / (48_000 * 2 * 2) * 1_000)
+          : undefined;
+        const source = Buffer.isBuffer(pcm) ? [pcm] : pcm;
+        const resource = createAudioResource(Readable.from(source), { inputType: StreamType.Raw });
+        this.#log.info("playback_started", {
+          guildId: channel.guild.id,
+          streaming: !Buffer.isBuffer(pcm),
+          ...(durationMs === undefined ? {} : { durationMs }),
+        });
         player.play(resource);
-        await entersState(player, AudioPlayerStatus.Idle, Math.max(10_000, durationMs + 10_000));
-        this.#log.info("playback_completed", { guildId: channel.guild.id, durationMs });
+        await entersState(
+          player,
+          AudioPlayerStatus.Idle,
+          durationMs === undefined ? 120_000 : Math.max(10_000, durationMs + 10_000),
+        );
+        this.#log.info("playback_completed", {
+          guildId: channel.guild.id,
+          ...(durationMs === undefined ? {} : { durationMs }),
+        });
       },
       stopSpeaking: () => {
         if (player.stop(true)) {

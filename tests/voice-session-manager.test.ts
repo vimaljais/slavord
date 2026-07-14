@@ -8,7 +8,7 @@ import {
 function createHarness() {
   let destroyed = false;
   let speaking = false;
-  let spokenPcm: Buffer | undefined;
+  let spokenPcm: Buffer | AsyncIterable<Buffer> | undefined;
   let destroyedListener = () => {};
   const connection: VoiceConnectionHandle = {
     destroy: () => {
@@ -70,6 +70,17 @@ test("plays speech through the active voice connection", async () => {
   assert.equal(await harness.manager.speak("guild-1", pcm), "spoken");
   assert.equal(harness.spokenPcm(), pcm);
   assert.equal(await harness.manager.speak("other-guild", pcm), "not_connected");
+});
+
+test("streams speech through the active voice connection", async () => {
+  const harness = createHarness();
+  await harness.manager.join(request);
+  const stream = (async function* () {
+    yield Buffer.from("first");
+    yield Buffer.from("second");
+  })();
+  assert.equal(await harness.manager.speak("guild-1", stream), "spoken");
+  assert.equal(harness.spokenPcm(), stream);
 });
 
 test("reports and stops active speech", async () => {
