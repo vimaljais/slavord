@@ -7,12 +7,17 @@ import {
   PermissionFlagsBits,
   type ChatInputCommandInteraction,
 } from "discord.js";
-import { ConversationAgent } from "../agent/conversation-agent.ts";
+import {
+  ConversationAgent,
+  shouldOfferArtifactCreation,
+  type AgentRunner,
+} from "../agent/conversation-agent.ts";
+import { ArtifactJobOrchestrator } from "../agent/artifact-job-orchestrator.ts";
 import {
   ConversationMemoryStore,
   conversationKey,
 } from "../agent/conversation-memory.ts";
-import { TurnController } from "../agent/turn-controller.ts";
+import { TurnController, type ActiveTurn } from "../agent/turn-controller.ts";
 import {
   loadLocalEnvironment,
   optionalNumberInRange,
@@ -43,15 +48,19 @@ import { VoiceAdmissionController } from "../voice/admission.ts";
 import { VoiceFollowUpTracker } from "../voice/follow-up.ts";
 import { VoiceSessionManager } from "../voice/session-manager.ts";
 import { createExecutionAttachments, splitDiscordMessage } from "./response.ts";
+import { ArtifactDeliveryService } from "./artifact-delivery.ts";
+import { classifyArtifactFollowUp } from "./artifact-follow-up.ts";
 
 loadLocalEnvironment();
 const releaseProcessLock = acquireProcessLock("discord-bot");
 
 const discordToken = requireEnvironment("DISCORD_TOKEN");
+const nimApiKey = requireEnvironment("NVIDIA_API_KEY");
+const nimBaseUrl = process.env.NVIDIA_NIM_BASE_URL;
 const nim = new NvidiaNimClient({
-  apiKey: requireEnvironment("NVIDIA_API_KEY"),
-  ...(process.env.NVIDIA_NIM_BASE_URL
-    ? { baseUrl: process.env.NVIDIA_NIM_BASE_URL }
+  apiKey: nimApiKey,
+  ...(nimBaseUrl
+    ? { baseUrl: nimBaseUrl }
     : {}),
   ...(process.env.NVIDIA_NIM_MODEL ? { model: process.env.NVIDIA_NIM_MODEL } : {}),
 });
@@ -65,17 +74,48 @@ const orchestrator = new OrchestratorClient({
     : {}),
   ...(maxCodeBytes === undefined ? {} : { maxCodeBytes }),
 });
+const artifactMaxFiles = optionalPositiveInteger("ARTIFACT_MAX_FILES");
+const artifactMaxTotalBytes = optionalPositiveInteger("ARTIFACT_MAX_TOTAL_BYTES");
+const artifactDelivery = process.env.ARTIFACT_PUBLIC_BASE_URL
+  ? new ArtifactDeliveryService({
+      trustedBaseUrl: process.env.ARTIFACT_PUBLIC_BASE_URL,
+      ...(process.env.ARTIFACT_DOWNLOAD_BASE_URL
+        ? { downloadBaseUrl: process.env.ARTIFACT_DOWNLOAD_BASE_URL }
+        : {}),
+      ...(artifactMaxFiles === undefined ? {} : { maxFiles: artifactMaxFiles }),
+      ...(artifactMaxTotalBytes === undefined
+        ? {} : { maxTotalBytes: artifactMaxTotalBytes }),
+    })
+  : undefined;
 const webSearch = process.env.TAVILY_API_KEY
   ? new TavilySearchClient({ apiKey: process.env.TAVILY_API_KEY })
   : undefined;
+const log = new Logger("discord-bot");
 const agent = new ConversationAgent(nim, orchestrator, webSearch);
+const artifactMaxTokens = optionalPositiveInteger("NVIDIA_ARTIFACT_MAX_TOKENS") ?? 8_192;
+const artifactJobTimeoutMs = optionalPositiveInteger("VOICE_ARTIFACT_JOB_TIMEOUT_MS") ?? 300_000;
+const artifactModel = process.env.NVIDIA_ARTIFACT_MODEL ?? "openai/gpt-oss-120b";
+const artifactFallbackModel = process.env.NVIDIA_ARTIFACT_FALLBACK_MODEL;
+const artifactFallbackAfterMs = optionalPositiveInteger("NVIDIA_ARTIFACT_FALLBACK_AFTER_MS") ?? 15_000;
+const artifactRequestTimeoutMs = optionalPositiveInteger("NVIDIA_ARTIFACT_REQUEST_TIMEOUT_MS") ?? 60_000;
+const artifactAgent = webSearch
+  ? new ArtifactJobOrchestrator(new NvidiaNimClient({
+      apiKey: nimApiKey,
+      ...(nimBaseUrl ? { baseUrl: nimBaseUrl } : {}),
+      model: artifactModel,
+      ...(artifactFallbackModel
+        ? { fallbackModel: artifactFallbackModel, fallbackAfterMs: artifactFallbackAfterMs }
+        : {}),
+      requestTimeoutMs: artifactRequestTimeoutMs,
+      maxTokens: artifactMaxTokens,
+    }), orchestrator, webSearch, (event) => log.info("artifact_job_stage", event))
+  : undefined;
 const transcription = new TranscriptionClient({
   ...(process.env.AI_RUNTIME_BASE_URL
     ? { baseUrl: process.env.AI_RUNTIME_BASE_URL }
     : {}),
 });
 const tts: SpeechSynthesizer = createSpeechSynthesizer();
-const log = new Logger("discord-bot");
 const voiceMinConfidence = optionalNumberInRange("VOICE_MIN_CONFIDENCE", 0, 1) ?? 0.35;
 const voiceMinUtteranceMs = optionalPositiveInteger("VOICE_MIN_UTTERANCE_MS") ?? 2_000;
 const voiceFollowUpMs = optionalPositiveInteger("VOICE_FOLLOW_UP_MS") ?? 30_000;
@@ -83,6 +123,14 @@ const memoryMaxTurns = optionalPositiveInteger("MEMORY_MAX_TURNS");
 const memoryMaxCharacters = optionalPositiveInteger("MEMORY_MAX_CHARACTERS");
 const botUsername = "mac";
 const activeChannels = new Set<string>();
+type ArtifactJobState = {
+  status: "running" | "completed" | "failed";
+  prompt: string;
+  result?: Awaited<ReturnType<typeof runRememberedTurn>>;
+  destination?: "channel" | "dm";
+};
+const artifactJobs = new Map<string, ArtifactJobState>();
+const artifactJobControllers = new Map<string, AbortController>();
 const turns = new TurnController();
 const voiceAdmission = new VoiceAdmissionController();
 const memory = new ConversationMemoryStore({
@@ -138,6 +186,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const key = conversationKey(interaction.guildId, interaction.channelId);
       turns.cancel(key);
       const cleared = memory.clear(key);
+      clearArtifactJobs(key);
       log.info("conversation_memory_cleared", {
         guildId: interaction.guildId,
         channelId: interaction.channelId,
@@ -188,12 +237,17 @@ async function handleAsk(interaction: ChatInputCommandInteraction): Promise<void
       `${interaction.user.displayName}: ${prompt}`,
       undefined,
       turn.signal,
+      shouldOfferArtifactCreation(prompt) ? requireArtifactAgent() : agent,
     );
     turn.signal.throwIfAborted();
-    const chunks = splitDiscordMessage(result.text);
+    const delivery = await prepareArtifactDelivery(result, turn.signal);
+    const chunks = splitDiscordMessage(withArtifactLinks(result.text, delivery.links));
+    const files = delivery.attachments.length > 0 || delivery.links.length > 0
+      ? delivery.attachments
+      : createExecutionAttachments(result);
     await interaction.editReply({
       content: chunks[0]!,
-      files: createExecutionAttachments(result),
+      files,
       allowedMentions: { parse: [] },
     });
     for (const chunk of chunks.slice(1)) {
@@ -202,6 +256,259 @@ async function handleAsk(interaction: ChatInputCommandInteraction): Promise<void
   } finally {
     turn.finish();
   }
+}
+
+async function startVoiceArtifactJob(options: {
+  turn: ActiveTurn;
+  key: string;
+  prompt: string;
+  inputLanguage: string;
+  textChannelId: string;
+  guildId: string;
+  userId: string;
+  turnId: string;
+}): Promise<void> {
+  const jobKey = artifactJobKey(options.key, options.userId);
+  artifactJobControllers.get(jobKey)?.abort();
+  const jobController = new AbortController();
+  artifactJobControllers.set(jobKey, jobController);
+  artifactJobs.set(jobKey, {
+    status: "running",
+    prompt: options.prompt,
+  });
+  const acknowledgement = artifactAcknowledgement(options.inputLanguage);
+  try {
+    if (voiceSessions.stopSpeaking(options.guildId)) {
+      log.info("playback_interrupted_by_request", {
+        guildId: options.guildId,
+        userId: options.userId,
+      });
+    }
+    await sendToTextChannel(options.textChannelId, acknowledgement, options.turn.signal)
+      .catch((error) => log.info("voice_artifact_acknowledgement_skipped", {
+        turnId: options.turnId,
+        guildId: options.guildId,
+        reason: errorMessage(error),
+      }));
+    const speechLanguage = selectSpeechLanguage(acknowledgement, options.inputLanguage);
+    const pcm = await tts.synthesizeDiscordPcm(
+      acknowledgement,
+      speechLanguage,
+      options.turn.signal,
+    );
+    options.turn.signal.throwIfAborted();
+    log.info("voice_artifact_job_started", {
+      turnId: options.turnId,
+      guildId: options.guildId,
+      userId: options.userId,
+      model: artifactModel,
+    });
+    void completeVoiceArtifactJob(options, jobController);
+    await voiceSessions.speak(options.guildId, pcm);
+    options.turn.signal.throwIfAborted();
+    voiceFollowUps.activate(options.guildId, options.userId);
+    options.turn.finish();
+  } catch (error) {
+    jobController.abort();
+    if (artifactJobControllers.get(jobKey) === jobController) {
+      artifactJobControllers.delete(jobKey);
+    }
+    options.turn.cancel();
+    options.turn.finish();
+    throw error;
+  }
+}
+
+async function completeVoiceArtifactJob(options: {
+  turn: ActiveTurn;
+  key: string;
+  prompt: string;
+  inputLanguage: string;
+  textChannelId: string;
+  guildId: string;
+  userId: string;
+  turnId: string;
+}, jobController: AbortController): Promise<void> {
+  const jobKey = artifactJobKey(options.key, options.userId);
+  const jobSignal = AbortSignal.any([
+    jobController.signal,
+    AbortSignal.timeout(artifactJobTimeoutMs),
+  ]);
+  try {
+    const result = await runRememberedTurn(
+      options.key,
+      options.prompt,
+      options.inputLanguage,
+      jobSignal,
+      requireArtifactAgent(),
+      false,
+    );
+    jobSignal.throwIfAborted();
+    const destination = await postVoiceArtifacts(
+      options.textChannelId,
+      result,
+      jobSignal,
+      options.userId,
+    );
+    if (destination === "none") {
+      throw new Error("Artifact generation completed without a deliverable file.");
+    }
+    if (artifactJobControllers.get(jobKey) !== jobController) return;
+    artifactJobs.set(jobKey, {
+      status: "completed",
+      prompt: options.prompt,
+      result,
+      destination,
+    });
+    log.info("voice_artifact_job_completed", {
+      turnId: options.turnId,
+      guildId: options.guildId,
+      userId: options.userId,
+      executions: result.executions.length,
+      destination,
+    });
+  } catch (error) {
+    if (artifactJobControllers.get(jobKey) !== jobController) return;
+    if (isAbortError(error)) {
+      artifactJobs.set(jobKey, {
+        status: "failed",
+        prompt: options.prompt,
+      });
+      log.info("voice_artifact_job_cancelled", {
+        turnId: options.turnId,
+        guildId: options.guildId,
+        userId: options.userId,
+      });
+      return;
+    }
+    log.error("voice_artifact_job_failed", error, {
+      turnId: options.turnId,
+      guildId: options.guildId,
+      userId: options.userId,
+    });
+    artifactJobs.set(jobKey, {
+      status: "failed",
+      prompt: options.prompt,
+    });
+    await sendWithDirectMessageFallback(
+      options.textChannelId,
+      options.userId,
+      { content: artifactFailureNotice(error) },
+    ).catch((sendError) => log.error("voice_artifact_failure_notice_failed", sendError, {
+      turnId: options.turnId,
+      guildId: options.guildId,
+    }));
+  } finally {
+    if (artifactJobControllers.get(jobKey) === jobController) {
+      artifactJobControllers.delete(jobKey);
+    }
+  }
+}
+
+function artifactAcknowledgement(inputLanguage: string): string {
+  return inputLanguage.toLowerCase().startsWith("hi")
+    ? "मैं इसे बना रहा हूँ। तैयार होने पर फ़ाइल तुम्हें भेज दूँगा।"
+    : "I'm creating that now. I'll send you the file when it's ready.";
+}
+
+function artifactJobKey(conversation: string, userId: string): string {
+  return `${conversation}:${userId}`;
+}
+
+function clearArtifactJobs(conversation: string): void {
+  const prefix = `${conversation}:`;
+  for (const [key, controller] of artifactJobControllers) {
+    if (key.startsWith(prefix)) {
+      controller.abort();
+      artifactJobControllers.delete(key);
+    }
+  }
+  for (const key of artifactJobs.keys()) {
+    if (key.startsWith(prefix)) {
+      artifactJobs.delete(key);
+    }
+  }
+}
+
+async function handleArtifactFollowUp(options: {
+  state: ArtifactJobState;
+  action: "status" | "resend";
+  turn: ActiveTurn;
+  key: string;
+  inputLanguage: string;
+  textChannelId: string;
+  guildId: string;
+  userId: string;
+}): Promise<void> {
+  try {
+    let response: string;
+    if (options.state.status === "running") {
+      response = "The file is still being created. I'll send it as soon as it's ready.";
+    } else if (options.state.status === "failed") {
+      response = "That file wasn't completed. Please ask me to create it again.";
+    } else if (options.action === "resend" && options.state.result) {
+      const destination = await postVoiceArtifacts(
+        options.textChannelId,
+        options.state.result,
+        options.turn.signal,
+        options.userId,
+      );
+      if (destination === "none") {
+        throw new Error("The completed artifact job has no deliverable file.");
+      }
+      artifactJobs.set(artifactJobKey(options.key, options.userId), {
+        ...options.state,
+        destination,
+      });
+      response = destination === "channel"
+        ? "I sent the file again in the linked channel."
+        : "I sent the file again in your direct messages.";
+    } else {
+      response = options.state.destination === "channel"
+        ? "The file is ready and was sent in the linked channel."
+        : "The file is ready and was sent in your direct messages.";
+    }
+    await speakVoiceMessage(
+      options.guildId,
+      response,
+      options.inputLanguage,
+      options.turn.signal,
+    );
+    log.info("voice_artifact_follow_up_completed", {
+      guildId: options.guildId,
+      userId: options.userId,
+      action: options.action,
+      status: options.state.status,
+    });
+  } finally {
+    options.turn.finish();
+  }
+}
+
+async function speakVoiceMessage(
+  guildId: string,
+  text: string,
+  inputLanguage: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const language = selectSpeechLanguage(text, inputLanguage);
+  const pcm = await tts.synthesizeDiscordPcm(text, language, signal);
+  signal.throwIfAborted();
+  await voiceSessions.speak(guildId, pcm);
+}
+
+async function sendToTextChannel(
+  textChannelId: string,
+  content: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  const channel = await client.channels.fetch(textChannelId);
+  signal?.throwIfAborted();
+  if (!channel?.isSendable()) {
+    throw new Error("The linked text channel cannot receive artifact job updates.");
+  }
+  await channel.send({ content, allowedMentions: { parse: [] } });
 }
 
 async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<void> {
@@ -356,7 +663,58 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
     return;
   }
 
+  const jobKey = artifactJobKey(key, utterance.userId);
+  const artifactState = artifactJobs.get(jobKey);
+  const artifactFollowUp = artifactState
+    ? classifyArtifactFollowUp(prompt)
+    : undefined;
+  const artifactRequested = shouldOfferArtifactCreation(prompt);
+  log.info("voice_prompt_routed", {
+    turnId: utterance.turnId,
+    guildId: utterance.guildId,
+    userId: utterance.userId,
+    route: artifactFollowUp ?? (artifactRequested ? "create_artifact" : "conversation"),
+  });
   const turn = turns.start(key);
+  if (artifactState && (artifactFollowUp === "status" || artifactFollowUp === "resend")) {
+    await handleArtifactFollowUp({
+      state: artifactState,
+      action: artifactFollowUp,
+      turn,
+      key,
+      inputLanguage: transcript.language,
+      textChannelId: session.textChannelId,
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+    });
+    return;
+  }
+  if (artifactState && artifactFollowUp === "revise") {
+    await startVoiceArtifactJob({
+      turn,
+      key,
+      prompt: `${artifactState.prompt}\nRequested revision: ${prompt}\nCreate and deliver a revised file.`,
+      inputLanguage: transcript.language,
+      textChannelId: session.textChannelId,
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      turnId: utterance.turnId,
+    });
+    return;
+  }
+  if (artifactRequested) {
+    await startVoiceArtifactJob({
+      turn,
+      key,
+      prompt: `${user.displayName}: ${prompt}`,
+      inputLanguage: transcript.language,
+      textChannelId: session.textChannelId,
+      guildId: utterance.guildId,
+      userId: utterance.userId,
+      turnId: utterance.turnId,
+    });
+    return;
+  }
   try {
     if (voiceSessions.stopSpeaking(utterance.guildId)) {
       log.info("playback_interrupted_by_request", {
@@ -373,6 +731,8 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
       transcript.language,
       turn.signal,
     );
+    turn.signal.throwIfAborted();
+    await postVoiceArtifacts(session.textChannelId, result, turn.signal);
     turn.signal.throwIfAborted();
     log.info("voice_agent_response_ready", {
       guildId: utterance.guildId,
@@ -405,6 +765,95 @@ async function handleCapturedUtterance(utterance: CapturedUtterance): Promise<vo
   } finally {
     turn.finish();
   }
+}
+
+async function prepareArtifactDelivery(
+  result: Awaited<ReturnType<typeof runRememberedTurn>>,
+  signal: AbortSignal,
+) {
+  const artifacts = result.executions.flatMap((execution) =>
+    "artifacts" in execution.outcome ? execution.outcome.artifacts : []);
+  if (artifacts.length === 0) {
+    return { attachments: [], links: [] };
+  }
+  if (!artifactDelivery) {
+    throw new Error("Artifact delivery is not configured. Set ARTIFACT_PUBLIC_BASE_URL.");
+  }
+  return artifactDelivery.prepare(artifacts, signal);
+}
+
+async function postVoiceArtifacts(
+  textChannelId: string,
+  result: Awaited<ReturnType<typeof runRememberedTurn>>,
+  signal: AbortSignal,
+  fallbackUserId?: string,
+): Promise<"channel" | "dm" | "none"> {
+  const hasArtifacts = result.executions.some((execution) =>
+    "artifacts" in execution.outcome && execution.outcome.artifacts.length > 0);
+  if (!hasArtifacts) {
+    return "none";
+  }
+  const delivery = await prepareArtifactDelivery(result, signal);
+  signal.throwIfAborted();
+  const message = {
+    content: withArtifactLinks(result.text, delivery.links),
+    files: delivery.attachments,
+    allowedMentions: { parse: [] },
+  } as const;
+  if (fallbackUserId) {
+    return sendWithDirectMessageFallback(textChannelId, fallbackUserId, message, signal);
+  }
+  const channel = await client.channels.fetch(textChannelId);
+  if (!channel?.isSendable()) {
+    throw new Error("The linked text channel cannot receive generated artifacts.");
+  }
+  await channel.send(message);
+  return "channel";
+}
+
+async function sendWithDirectMessageFallback(
+  textChannelId: string,
+  userId: string,
+  message: Parameters<Awaited<ReturnType<typeof client.users.fetch>>["send"]>[0],
+  signal?: AbortSignal,
+): Promise<"channel" | "dm"> {
+  signal?.throwIfAborted();
+  try {
+    const channel = await client.channels.fetch(textChannelId);
+    signal?.throwIfAborted();
+    if (!channel?.isSendable()) {
+      throw new Error("The linked text channel is not sendable.");
+    }
+    await channel.send(message);
+    return "channel";
+  } catch (channelError) {
+    signal?.throwIfAborted();
+    log.info("artifact_channel_delivery_failed", {
+      textChannelId,
+      userId,
+      reason: errorMessage(channelError),
+    });
+    const user = await client.users.fetch(userId);
+    signal?.throwIfAborted();
+    await user.send(message);
+    return "dm";
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function artifactFailureNotice(error: unknown): string {
+  const detail = errorMessage(error).replace(/\s+/g, " ").trim();
+  const bounded = detail.length <= 500 ? detail : `${detail.slice(0, 500)}...`;
+  return `I couldn't create that file. ${bounded}`;
+}
+
+function withArtifactLinks(text: string, links: string[]): string {
+  return links.length === 0
+    ? text
+    : `${text}\n\nDownload: ${links.join("\n")}`;
 }
 
 async function handleShortControlUtterance(
@@ -533,6 +982,20 @@ async function handleJoin(interaction: ChatInputCommandInteraction): Promise<voi
   }
 
   await interaction.deferReply();
+  let artifactDeliveryWarning = "";
+  try {
+    const textChannel = await client.channels.fetch(interaction.channelId);
+    if (!textChannel?.isSendable()) {
+      throw new Error("Channel is not sendable.");
+    }
+  } catch (error) {
+    artifactDeliveryWarning = " I cannot access this text channel for file attachments, so generated files will be sent by DM. Grant my bot role View Channel, Send Messages, Attach Files, and Read Message History on this channel or its category.";
+    log.info("voice_text_channel_unavailable", {
+      guildId: interaction.guildId,
+      textChannelId: interaction.channelId,
+      reason: errorMessage(error),
+    });
+  }
   const result = await voiceSessions.join({
     guildId: interaction.guildId,
     voiceChannelId: channel.id,
@@ -547,7 +1010,7 @@ async function handleJoin(interaction: ChatInputCommandInteraction): Promise<voi
   } else {
     voiceFollowUps.clearGuild(interaction.guildId);
     log.info("voice_session_joined", { guildId: interaction.guildId, voiceChannelId: channel.id });
-    await interaction.editReply("Joined and listening. Say “Mac” before a request. Audio is discarded after transcription. Use /stop to pause or /leave to disconnect.");
+    await interaction.editReply(`Joined and listening. Say “Mac” before a request. Audio is discarded after transcription. Use /stop to pause or /leave to disconnect.${artifactDeliveryWarning}`);
   }
 }
 
@@ -558,11 +1021,15 @@ async function handleLeave(interaction: ChatInputCommandInteraction): Promise<vo
   }
   const session = voiceSessions.session;
   if (session?.guildId === interaction.guildId) {
-    turns.cancel(conversationKey(session.guildId, session.textChannelId));
+    const key = conversationKey(session.guildId, session.textChannelId);
+    turns.cancel(key);
+    clearArtifactJobs(key);
   }
   const left = voiceSessions.leave(interaction.guildId);
   if (left && session) {
-    memory.clear(conversationKey(session.guildId, session.textChannelId));
+    const key = conversationKey(session.guildId, session.textChannelId);
+    memory.clear(key);
+    clearArtifactJobs(key);
     voiceFollowUps.clearGuild(session.guildId);
   }
   log.info("voice_session_leave", { guildId: interaction.guildId, left });
@@ -576,11 +1043,13 @@ async function runRememberedTurn(
   prompt: string,
   inputLanguage?: string,
   signal?: AbortSignal,
+  selectedAgent: AgentRunner = agent,
+  lockChannel = true,
 ) {
-  activeChannels.add(key);
+  if (lockChannel) activeChannels.add(key);
   const memoryRevision = memory.revision(key);
   try {
-    const result = await agent.run(prompt, inputLanguage, memory.history(key), signal);
+    const result = await selectedAgent.run(prompt, inputLanguage, memory.history(key), signal);
     signal?.throwIfAborted();
     const remembered = memory.append(key, prompt, result.text, memoryRevision);
     log.info("conversation_memory_updated", {
@@ -590,8 +1059,15 @@ async function runRememberedTurn(
     });
     return result;
   } finally {
-    activeChannels.delete(key);
+    if (lockChannel) activeChannels.delete(key);
   }
+}
+
+function requireArtifactAgent(): ArtifactJobOrchestrator {
+  if (!artifactAgent) {
+    throw new Error("Artifact jobs require TAVILY_API_KEY so the orchestrator can research and verify source material.");
+  }
+  return artifactAgent;
 }
 
 async function handleListen(interaction: ChatInputCommandInteraction): Promise<void> {

@@ -30,6 +30,10 @@ export type AssistantCompletion = Extract<ChatMessage, { role: "assistant" }> & 
 export type NvidiaNimClientOptions = {
   apiKey: string;
   model?: string;
+  fallbackModel?: string;
+  fallbackAfterMs?: number;
+  requestTimeoutMs?: number;
+  maxTokens?: number;
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
 };
@@ -40,8 +44,13 @@ const DEFAULT_MODEL = "meta/llama-3.1-8b-instruct";
 export class NvidiaNimClient {
   readonly #apiKey: string;
   readonly #model: string;
+  readonly #fallbackModel: string | undefined;
+  readonly #fallbackAfterMs: number | undefined;
+  readonly #requestTimeoutMs: number | undefined;
+  readonly #maxTokens: number;
   readonly #baseUrl: string;
   readonly #fetch: typeof globalThis.fetch;
+  #useFallback = false;
 
   constructor(options: NvidiaNimClientOptions) {
     if (!options.apiKey) {
@@ -49,6 +58,10 @@ export class NvidiaNimClient {
     }
     this.#apiKey = options.apiKey;
     this.#model = options.model ?? DEFAULT_MODEL;
+    this.#fallbackModel = options.fallbackModel;
+    this.#fallbackAfterMs = options.fallbackAfterMs;
+    this.#requestTimeoutMs = options.requestTimeoutMs;
+    this.#maxTokens = options.maxTokens ?? 768;
     this.#baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/$/, "");
     this.#fetch = options.fetch ?? globalThis.fetch;
   }
@@ -59,25 +72,63 @@ export class NvidiaNimClient {
     toolChoice: ChatToolChoice = "auto",
     signal?: AbortSignal,
   ): Promise<AssistantCompletion> {
-    const response = await this.#fetch(`${this.#baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        Authorization: `Bearer ${this.#apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: this.#model,
-        messages,
-        max_tokens: 768,
-        temperature: 0.2,
-        top_p: 0.7,
-        stream: false,
-        chat_template_kwargs: { enable_thinking: false },
-        ...(tools ? { tools, tool_choice: toolChoice } : {}),
-      }),
-      ...(signal ? { signal } : {}),
-    });
+    if (this.#useFallback && this.#fallbackModel) {
+      return this.#completeWithModel(this.#fallbackModel, messages, tools, toolChoice, signal);
+    }
+    if (!this.#fallbackModel || !this.#fallbackAfterMs) {
+      return this.#completeWithModel(this.#model, messages, tools, toolChoice, signal);
+    }
+
+    const timeoutSignal = AbortSignal.timeout(this.#fallbackAfterMs);
+    const primarySignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+    try {
+      return await this.#completeWithModel(this.#model, messages, tools, toolChoice, primarySignal);
+    } catch (error) {
+      if (signal?.aborted || !timeoutSignal.aborted) throw error;
+      this.#useFallback = true;
+      return this.#completeWithModel(this.#fallbackModel, messages, tools, toolChoice, signal);
+    }
+  }
+
+  async #completeWithModel(
+    model: string,
+    messages: ChatMessage[],
+    tools: ChatTool[] | undefined,
+    toolChoice: ChatToolChoice,
+    signal: AbortSignal | undefined,
+  ): Promise<AssistantCompletion> {
+    const requestSignal = this.#requestTimeoutMs
+      ? signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(this.#requestTimeoutMs)])
+        : AbortSignal.timeout(this.#requestTimeoutMs)
+      : signal;
+    let response: Response;
+    try {
+      response = await this.#fetch(`${this.#baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${this.#apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          max_tokens: this.#maxTokens,
+          temperature: 0.2,
+          top_p: 0.7,
+          stream: false,
+          chat_template_kwargs: { enable_thinking: false },
+          ...(tools ? { tools, tool_choice: toolChoice } : {}),
+        }),
+        ...(requestSignal ? { signal: requestSignal } : {}),
+      });
+    } catch (error) {
+      if (!signal?.aborted && requestSignal?.aborted && this.#requestTimeoutMs) {
+        throw new Error(`NVIDIA NIM model ${model} timed out after ${this.#requestTimeoutMs} ms.`, { cause: error });
+      }
+      throw error;
+    }
 
     if (!response.ok) {
       throw new Error(`NVIDIA NIM request failed with HTTP ${response.status}: ${await readResponseMessage(response)}`);

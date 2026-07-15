@@ -98,6 +98,7 @@ services:
       AI_RUNTIME_BASE_URL: http://ai-runtime:8100
       TTS_BASE_URL: http://ai-runtime:8100
       ORCHESTRATOR_BASE_URL: ${ORCHESTRATOR_DOCKER_BASE_URL:-http://host.docker.internal:8090}
+      ARTIFACT_DOWNLOAD_BASE_URL: ${ARTIFACT_DOCKER_DOWNLOAD_BASE_URL:-http://host.docker.internal:8091}
       VOICE_MIN_UTTERANCE_MS: ${VOICE_MIN_UTTERANCE_MS:-2000}
     extra_hosts:
       - host.docker.internal:host-gateway

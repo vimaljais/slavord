@@ -205,8 +205,33 @@ function parseExecutionResult(value: unknown): ExecutionDetails & {
     exitCode,
     timedOut,
     durationMs,
-    artifacts: Array.isArray(artifacts) ? (artifacts as Artifact[]) : [],
+    artifacts: parseArtifacts(artifacts),
   };
+}
+
+function parseArtifacts(value: unknown): Artifact[] {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new TypeError("artifacts must be an array");
+  }
+  return value.map((artifact, index) => {
+    if (!isRecord(artifact) ||
+        typeof artifact.name !== "string" || !artifact.name ||
+        typeof artifact.url !== "string" || !artifact.url ||
+        typeof artifact.contentType !== "string" || !artifact.contentType ||
+        typeof artifact.sizeBytes !== "number" ||
+        !Number.isSafeInteger(artifact.sizeBytes) || artifact.sizeBytes <= 0) {
+      throw new TypeError(`artifact ${index} has invalid fields`);
+    }
+    return {
+      name: artifact.name,
+      url: artifact.url,
+      contentType: artifact.contentType,
+      sizeBytes: artifact.sizeBytes,
+    };
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

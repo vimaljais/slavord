@@ -67,6 +67,40 @@ npm run cli -- chat --prompt "Use Python to calculate the first 20 Fibonacci num
 
 The agent offers tools according to the request. `execute_code` is available for explicit run, calculate, or test requests. When `TAVILY_API_KEY` is set, freshness-sensitive requests expose `web_search` through the official Tavily SDK for current events, news, weather, prices, scores, schedules, elections, office holders, and releases. Stable questions do not spend search credits, while requests needing both current data and calculation can use both tools.
 
+Requests to create presentations, documents, spreadsheets, PDFs, charts,
+images, archives, or data files use `create_artifact`. The isolated Python
+runner includes `python-pptx`, `python-docx`, `openpyxl`, ReportLab,
+Matplotlib, Pandas, NumPy, and Pillow. Generated files are written to
+`/tmp/outputs/`, uploaded by the orchestrator, validated by the bot, and
+attached directly to Discord when they fit its request-size limit. Configure
+the trusted public and internal retrieval endpoints with
+`ARTIFACT_PUBLIC_BASE_URL` and `ARTIFACT_DOWNLOAD_BASE_URL`.
+Voice artifact requests are acknowledged immediately in voice and in the
+linked text channel. Generation then runs in the background and posts the
+finished file or a failure notice to that channel. Set `NVIDIA_ARTIFACT_MODEL`
+to override the dedicated artifact orchestrator's default `openai/gpt-oss-120b`
+model without slowing ordinary conversational turns. Set
+`NVIDIA_ARTIFACT_FALLBACK_MODEL` to opt into a secondary tool-capable model;
+`NVIDIA_ARTIFACT_FALLBACK_AFTER_MS` controls how long the primary gets before
+the client switches to that model for the rest of the job. The orchestrator
+routes current or explicitly researched requests through Tavily before forcing
+sandbox execution, and routes stable requests directly to execution. It applies format-specific quality
+rules for PPTX, DOCX, XLSX, and PDF files, and requires in-sandbox validation
+before accepting a deliverable. Format guidance uses a progressive skills flow:
+the orchestrator routes against the skill catalog, loads only the selected
+format's full instructions into the job, and then lets the model plan research
+and execution. This avoids spending a model round on skill selection while
+keeping unrelated skill bodies out of context. A model response may request multiple tools; the
+orchestrator executes each call in order and returns a matching tool result for
+each before continuing. `NVIDIA_ARTIFACT_MAX_TOKENS` controls the generated-code
+budget, and `VOICE_ARTIFACT_JOB_TIMEOUT_MS` bounds the whole background job.
+Artifact jobs require `TAVILY_API_KEY`.
+
+The bot needs `View Channel`, `Send Messages`, and `Attach Files` in the text
+channel used for `/join`. If Discord denies channel delivery, generation still
+continues and the bot attempts to send the completed file directly to the
+requesting user.
+
 Web results are limited to five sources with bounded snippets. Mac treats page text as untrusted evidence, compares results when possible, and names source publications and dates without reading raw URLs aloud. Generated tool arguments are validated outside the model, and each stdout/stderr value returned from the sandbox is limited to 16 KiB.
 
 ## Discord bot
@@ -131,7 +165,7 @@ npm run ai-runtime
 npm run bot
 ```
 
-Join a Discord voice channel and run `/join`. Listening starts immediately. In English, say “Mac, calculate six times seven.” In Hindi, say “मैक, आसमान नीला क्यों है?” Mac answers in the same language and speaks in the voice channel. Voice turns do not post transcripts or responses in the text channel. `/ask` remains text-based.
+Join a Discord voice channel and run `/join`. Listening starts immediately. In English, say “Mac, calculate six times seven.” In Hindi, say “मैक, आसमान नीला क्यों है?” Mac answers in the same language and speaks in the voice channel. Voice turns do not post ordinary transcripts or responses in the text channel. For generated files, Mac immediately confirms the background job in voice and text, then posts the finished file to the text channel linked by `/join`. `/ask` remains text-based and waits for its result.
 
 After Mac completes a response, the same speaker has a 30-second follow-up window and can continue without repeating the wake name. Other speakers still need “Mac” or “मैक”. Say “stop Mac”, “Mac, stop listening”, or “Mac, go to sleep” to close your follow-up window immediately; the next request must use the wake name. `/stop`, `/leave`, `/forget`, and expiry also close the follow-up window. Configure its duration with `VOICE_FOLLOW_UP_MS`.
 
@@ -157,11 +191,11 @@ MAGPIE_HINDI_VOICE=Magpie-Multilingual.HI-IN.Sofia
 
 Magpie uses the documented `/v1/audio/synthesize_online` endpoint. Audio starts playing while PCM chunks are still arriving, and stop commands cancel Discord playback without waiting for the full response. Neutral speech is the default; obvious positive or sensitive wording selects restrained Happy or Calm voice variants. A self-hosted Speech NIM requires a supported NVIDIA GPU, so this AMD/ROCm machine must use Kokoro locally or point `MAGPIE_TTS_BASE_URL` at a remote Magpie deployment.
 
-Spoken answers are limited to two sentences and 260 characters. Broad questions receive the key point first instead of a long monologue. During playback, ordinary microphone activity is captured but does not stop Mac by itself. Say “stop”, “stop speaking”, or “Mac, stop” in English; say “रुको”, “चुप”, or “मैक, बोलना बंद करो” in Hindi. A new valid request beginning with “Mac” or “मैक” also interrupts the current answer after transcription.
+Spoken answers use complete sentences within a 600-character budget. Broad questions receive the key point first instead of a long monologue. During playback, ordinary microphone activity is captured but does not stop Mac by itself. Say “stop”, “stop speaking”, or “Mac, stop” in English; say “रुको”, “चुप”, or “मैक, बोलना बंद करो” in Hindi. A new valid request beginning with “Mac” or “मैक” also interrupts the current answer after transcription.
 
-The default hosted model is `meta/llama-3.1-8b-instruct`, with thinking disabled and a 512-token generation limit. In a local API Catalog benchmark it returned a short answer in about 0.37 seconds and a valid `execute_code` tool call in about 0.44 seconds. The previously configured `z-ai/glm-5.2` took about 1.73 and 3.28 seconds respectively. Actual latency still depends on NVIDIA queueing, transcription length, and whether sandbox execution is requested.
+The default hosted model is `meta/llama-3.1-8b-instruct`, with thinking disabled and a 768-token generation limit. In a local API Catalog benchmark it returned a short answer in about 0.37 seconds and a valid `execute_code` tool call in about 0.44 seconds. The previously configured `z-ai/glm-5.2` took about 1.73 and 3.28 seconds respectively. Actual latency still depends on NVIDIA queueing, transcription length, and whether sandbox execution is requested.
 
-Mac is a general conversational assistant first. General knowledge, explanations, advice, brainstorming, casual conversation, and questions about programming are answered directly. The sandbox tool is offered to the model only when the user explicitly asks to calculate, run, execute, or test something, which prevents ordinary conversation from being misclassified as code execution.
+Mac is a general conversational assistant first. General knowledge, explanations, advice, brainstorming, casual conversation, and questions about programming are answered directly. The sandbox tool is offered to the model only when the user explicitly asks to calculate, run, execute, test, or create a downloadable artifact, which prevents ordinary conversation from being misclassified as code execution.
 
 Mac remembers successful user and assistant turns within each Discord text channel, so `/ask` follow-ups and voice requests from a session joined in that channel share context. Speaker display names distinguish people in a group conversation. Memory is held only in the bot process, never stores raw audio or tool output, and disappears on restart, `/forget`, or `/leave` for the linked voice session. By default it retains at most 20 complete turns and 12,000 characters; tune these bounds with `MEMORY_MAX_TURNS` and `MEMORY_MAX_CHARACTERS`.
 

@@ -63,6 +63,98 @@ test("forces a specific NIM tool when requested", async () => {
   });
 });
 
+test("supports a larger token budget for artifact generation", async () => {
+  let body: Record<string, unknown> = {};
+  const client = new NvidiaNimClient({
+    apiKey: "test-key",
+    maxTokens: 4_096,
+    fetch: async (_input, init) => {
+      body = JSON.parse(String(init?.body));
+      return Response.json({ choices: [{ message: { role: "assistant", content: "Done." } }] });
+    },
+  });
+
+  await client.complete([{ role: "user", content: "Create a presentation" }]);
+  assert.equal(body.max_tokens, 4_096);
+});
+
+test("bounds a model request with a descriptive timeout", async () => {
+  const client = new NvidiaNimClient({
+    apiKey: "test-key",
+    model: "slow-model",
+    requestTimeoutMs: 5,
+    fetch: async (_input, init) => {
+      await new Promise((_resolve, reject) => {
+        const requestHandle = setTimeout(() => reject(new Error("request did not abort")), 100);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(requestHandle);
+          reject(init.signal?.reason);
+        }, { once: true });
+      });
+      throw new Error("unreachable");
+    },
+  });
+
+  await assert.rejects(
+    () => client.complete([{ role: "user", content: "Create a file" }]),
+    /NVIDIA NIM model slow-model timed out after 5 ms/,
+  );
+});
+
+test("falls back after a primary-model timeout and keeps using the fallback", async () => {
+  const models: string[] = [];
+  const client = new NvidiaNimClient({
+    apiKey: "test-key",
+    model: "slow-model",
+    fallbackModel: "fast-model",
+    fallbackAfterMs: 5,
+    fetch: async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string };
+      models.push(body.model);
+      if (body.model === "slow-model") {
+        await new Promise((_resolve, reject) => {
+          const requestHandle = setTimeout(() => reject(new Error("request did not abort")), 100);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(requestHandle);
+            reject(init.signal?.reason);
+          }, { once: true });
+        });
+      }
+      return Response.json({ choices: [{ message: { role: "assistant", content: "Done." } }] });
+    },
+  });
+
+  await client.complete([{ role: "user", content: "Create a file" }]);
+  await client.complete([{ role: "user", content: "Summarize it" }]);
+
+  assert.deepEqual(models, ["slow-model", "fast-model", "fast-model"]);
+});
+
+test("does not fall back after caller cancellation", async () => {
+  const controller = new AbortController();
+  let requests = 0;
+  const client = new NvidiaNimClient({
+    apiKey: "test-key",
+    model: "slow-model",
+    fallbackModel: "fast-model",
+    fallbackAfterMs: 1_000,
+    fetch: async (_input, init) => {
+      requests += 1;
+      controller.abort();
+      await new Promise((_resolve, reject) => {
+        queueMicrotask(() => reject(init?.signal?.reason));
+      });
+      throw new Error("unreachable");
+    },
+  });
+
+  await assert.rejects(
+    () => client.complete([{ role: "user", content: "Create a file" }], undefined, "auto", controller.signal),
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+  assert.equal(requests, 1);
+});
+
 test("does not allow a NIM client without an API key", () => {
   assert.throws(() => new NvidiaNimClient({ apiKey: "" }), /NVIDIA_API_KEY is required/);
 });

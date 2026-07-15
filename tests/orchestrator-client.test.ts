@@ -35,7 +35,10 @@ before(async () => {
         ? { stdout: "", stderr: "", exitCode: null, timedOut: true, durationMs: 20_000 }
         : mode === "code-failure"
           ? { stdout: "", stderr: "NameError", exitCode: 1, timedOut: false, durationMs: 20 }
-          : { stdout: "42\n", stderr: "", exitCode: 0, timedOut: false, durationMs: 10 };
+          : mode === "invalid-artifact"
+            ? { stdout: "", stderr: "", exitCode: 0, timedOut: false, durationMs: 10,
+                artifacts: [{ name: "deck.pptx", url: 42, contentType: "x", sizeBytes: 4 }] }
+            : { stdout: "42\n", stderr: "", exitCode: 0, timedOut: false, durationMs: 10 };
     response.end(JSON.stringify(result));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -104,4 +107,8 @@ test("rejects invalid arguments without making a request", async () => {
 test("classifies connection failure as unavailable", async () => {
   const client = new OrchestratorClient({ baseUrl: "http://127.0.0.1:1" });
   assert.equal((await client.execute(request)).kind, "unavailable");
+});
+
+test("rejects malformed artifact metadata", async () => {
+  assert.equal((await clientFor("invalid-artifact").execute(request)).kind, "unavailable");
 });

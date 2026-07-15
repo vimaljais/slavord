@@ -15,6 +15,7 @@ import type { TavilySearchClient, WebSearchTopic } from "../search/tavily-client
 
 const MAX_TOOL_OUTPUT_BYTES = 16 * 1_024;
 const MAX_SPOKEN_CHARACTERS = 600;
+const MAX_TOOL_CALLS = 3;
 
 export type AgentExecution = {
   language: ExecuteCodeLanguage;
@@ -26,6 +27,15 @@ export type AgentTurnResult = {
   text: string;
   executions: AgentExecution[];
 };
+
+export interface AgentRunner {
+  run(
+    prompt: string,
+    inputLanguage?: string,
+    history?: ChatMessage[],
+    signal?: AbortSignal,
+  ): Promise<AgentTurnResult>;
+}
 
 const EXECUTE_CODE_TOOL: ChatTool = {
   type: "function",
@@ -41,6 +51,27 @@ const EXECUTE_CODE_TOOL: ChatTool = {
           description: "Complete non-interactive source code that prints its result.",
         },
         timeoutMs: { type: "integer", minimum: 1_000, maximum: 20_000, default: 10_000 },
+      },
+      required: ["language", "code"],
+      additionalProperties: false,
+    },
+  },
+};
+
+const CREATE_ARTIFACT_TOOL: ChatTool = {
+  type: "function",
+  function: {
+    name: "create_artifact",
+    description: "Create a requested downloadable file in an isolated Python sandbox. Write every deliverable to /tmp/outputs/. Available libraries include python-pptx, python-docx, openpyxl, reportlab, matplotlib, pandas, numpy, and Pillow.",
+    parameters: {
+      type: "object",
+      properties: {
+        language: { type: "string", enum: ["python"] },
+        code: {
+          type: "string",
+          description: "Complete non-interactive Python source that writes the requested file or files to /tmp/outputs/ and prints a short summary.",
+        },
+        timeoutMs: { type: "integer", minimum: 1_000, maximum: 20_000, default: 20_000 },
       },
       required: ["language", "code"],
       additionalProperties: false,
@@ -78,6 +109,7 @@ export class ConversationAgent {
     history: ChatMessage[] = [],
     signal?: AbortSignal,
   ): Promise<AgentTurnResult> {
+    const artifactRequested = shouldOfferArtifactCreation(prompt);
     const executionRequested = shouldOfferExecution(prompt);
     const webSearchRequested = shouldOfferWebSearch(prompt);
       if (webSearchRequested && !this.webSearch) {
@@ -85,6 +117,7 @@ export class ConversationAgent {
       }
       const tools = [
       ...(executionRequested ? [EXECUTE_CODE_TOOL] : []),
+      ...(artifactRequested ? [CREATE_ARTIFACT_TOOL] : []),
       ...(webSearchRequested && this.webSearch ? [WEB_SEARCH_TOOL] : []),
     ];
     const messages: ChatMessage[] = [
@@ -97,15 +130,18 @@ export class ConversationAgent {
     ];
     const executions: AgentExecution[] = [];
     let webSearchCompleted = false;
+    let artifactCreated = false;
 
-    for (let toolRound = 0; toolRound <= 2; toolRound += 1) {
+    for (let toolRound = 0; toolRound <= MAX_TOOL_CALLS; toolRound += 1) {
       signal?.throwIfAborted();
       const toolChoice: ChatToolChoice = webSearchRequested && !webSearchCompleted
         ? { type: "function", function: { name: "web_search" } }
-        : "auto";
+        : artifactRequested && !artifactCreated
+          ? { type: "function", function: { name: "create_artifact" } }
+          : "auto";
       const assistant = await this.nim.complete(
         messages,
-        tools.length > 0 ? tools : undefined,
+        tools.length > 0 && !artifactCreated ? tools : undefined,
         toolChoice,
         signal,
       );
@@ -120,6 +156,9 @@ export class ConversationAgent {
         }
         if (!assistant.content) {
           throw new Error("NVIDIA NIM returned neither text nor a tool call.");
+        }
+        if (artifactRequested && !artifactCreated) {
+          throw new Error("NVIDIA NIM did not create the requested artifact.");
         }
         if (webSearchCompleted && isWebSearchAnnouncement(assistant.content)) {
           messages.push({
@@ -139,8 +178,12 @@ export class ConversationAgent {
           executions,
         };
       }
-      if (toolRound === 2) {
-        throw new Error("NVIDIA NIM exceeded the two-tool-call limit for one turn.");
+      if (toolRound === MAX_TOOL_CALLS) {
+        const unmet = [
+          webSearchRequested && !webSearchCompleted ? "web search" : undefined,
+          artifactRequested && !artifactCreated ? "artifact creation" : undefined,
+        ].filter(Boolean).join(" and ") || "final response";
+        throw new Error(`NVIDIA NIM could not complete ${unmet} within ${MAX_TOOL_CALLS} tool calls.`);
       }
       if (toolCalls.length !== 1) {
         throw new Error("Only one tool call may be requested at a time.");
@@ -152,6 +195,12 @@ export class ConversationAgent {
       }
       if (result.execution) {
         executions.push(result.execution);
+        if (toolCalls[0]!.function.name === "create_artifact" &&
+            "artifacts" in result.execution.outcome &&
+            result.execution.outcome.kind === "success" &&
+            result.execution.outcome.artifacts.length > 0) {
+          artifactCreated = true;
+        }
       }
       messages.push({
         role: "tool",
@@ -175,7 +224,7 @@ export class ConversationAgent {
       const response = await this.webSearch.search(arguments_, signal);
       return { content: JSON.stringify(response) };
     }
-    if (toolCall.function.name === "execute_code") {
+    if (toolCall.function.name === "execute_code" || toolCall.function.name === "create_artifact") {
       const arguments_ = parseExecuteArguments(toolCall.function.arguments);
       const outcome = await this.orchestrator.execute(arguments_, signal);
       const execution = { language: arguments_.language, code: arguments_.code, outcome };
@@ -223,6 +272,14 @@ export function shouldOfferExecution(prompt: string): boolean {
     /\b(?:run|execute|test)\b[^.!?]*\b(?:this|it|code|script|program|function|snippet|python|javascript|typescript|golang|go|bash)\b/i
       .test(prompt) ||
     /\buse\s+(?:python|javascript|typescript|golang|go|bash)\s+to\b/i.test(prompt);
+}
+
+export function shouldOfferArtifactCreation(prompt: string): boolean {
+  const action = "(?:create|make|generate|build|export|produce|prepare|save|write|give|send|share|attach|post|put|turn|convert)";
+  const artifact = "(?:presentation|slides?|slide deck|deck|powerpoint|pptx?|pdf|report|document|docx|spreadsheet|xlsx|excel|csv|chart|graph|image|png|jpe?g|zip|archive|file)";
+  return new RegExp(`\\b${action}\\b[^.!?]{0,140}\\b${artifact}\\b`, "i").test(prompt) ||
+    new RegExp(`\\b${artifact}\\b[^.!?]{0,140}\\b${action}\\b`, "i").test(prompt) ||
+    /\b(?:as|into|in)\s+(?:an?\s+)?(?:pptx?|powerpoint|pdf|docx|word document|xlsx|excel|spreadsheet|csv|file)\b/i.test(prompt);
 }
 
 export function shouldOfferWebSearch(prompt: string): boolean {

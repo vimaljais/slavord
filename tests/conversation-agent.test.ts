@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   ConversationAgent,
   formatSpokenResponse,
+  shouldOfferArtifactCreation,
   shouldOfferExecution,
   shouldOfferWebSearch,
 } from "../src/agent/conversation-agent.ts";
@@ -213,6 +214,118 @@ test("offers code execution only for explicit coding intent", () => {
   assert.equal(shouldOfferExecution("इसका हिसाब लगाओ"), true);
 });
 
+test("recognizes general artifact creation requests", () => {
+  assert.equal(shouldOfferArtifactCreation("Create a five-slide PowerPoint about Kubernetes"), true);
+  assert.equal(shouldOfferArtifactCreation("Generate an XLSX spreadsheet for these totals"), true);
+  assert.equal(shouldOfferArtifactCreation("Give me that data as a PowerPoint"), true);
+  assert.equal(shouldOfferArtifactCreation("Put what you just told me into a file"), true);
+  assert.equal(shouldOfferArtifactCreation("Send me an Excel spreadsheet with those numbers"), true);
+  assert.equal(shouldOfferArtifactCreation("I want this in a PDF"), true);
+  assert.equal(shouldOfferArtifactCreation("Explain how PowerPoint files work"), false);
+  assert.equal(shouldOfferArtifactCreation("Tell me the data directly"), false);
+});
+
+test("forces artifact creation and requires a produced file", async () => {
+  const toolChoices: unknown[] = [];
+  let completion = 0;
+  const agent = new ConversationAgent(
+    {
+      complete: async (_messages, _tools, toolChoice) => {
+        toolChoices.push(toolChoice);
+        completion += 1;
+        return completion === 1
+          ? {
+              role: "assistant",
+              content: null,
+              tool_calls: [{
+                id: "artifact-1",
+                type: "function",
+                function: {
+                  name: "create_artifact",
+                  arguments: JSON.stringify({
+                    language: "python",
+                    code: "open('/tmp/outputs/deck.pptx', 'wb').write(b'deck')",
+                  }),
+                },
+              }],
+            }
+          : { role: "assistant", content: "I created the presentation and attached it." };
+      },
+    },
+    {
+      execute: async () => ({
+        kind: "success",
+        stdout: "created deck.pptx",
+        stderr: "",
+        exitCode: 0,
+        durationMs: 20,
+        artifacts: [{
+          name: "deck.pptx",
+          url: "http://localhost:8091/objects/123e4567-e89b-42d3-a456-426614174000/deck.pptx",
+          contentType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+          sizeBytes: 4,
+        }],
+      }),
+    },
+  );
+
+  const result = await agent.run("Create a PowerPoint about Kubernetes");
+  assert.deepEqual(toolChoices[0], {
+    type: "function",
+    function: { name: "create_artifact" },
+  });
+  assert.equal(result.executions[0]?.outcome.kind, "success");
+});
+
+test("disables tools after an artifact is produced", async () => {
+  const offeredTools: Array<ChatTool[] | undefined> = [];
+  let completion = 0;
+  const agent = new ConversationAgent(
+    {
+      complete: async (_messages, tools) => {
+        offeredTools.push(tools);
+        completion += 1;
+        return completion === 1
+          ? {
+              role: "assistant",
+              content: null,
+              tool_calls: [{
+                id: "artifact-1",
+                type: "function",
+                function: {
+                  name: "create_artifact",
+                  arguments: JSON.stringify({
+                    language: "python",
+                    code: "open('/tmp/outputs/deck.pptx', 'wb').write(b'deck')",
+                  }),
+                },
+              }],
+            }
+          : { role: "assistant", content: "I created the presentation and attached it." };
+      },
+    },
+    {
+      execute: async () => ({
+        kind: "success",
+        stdout: "created deck.pptx",
+        stderr: "",
+        exitCode: 0,
+        durationMs: 20,
+        artifacts: [{
+          name: "deck.pptx",
+          url: "http://localhost:8091/objects/123e4567-e89b-42d3-a456-426614174000/deck.pptx",
+          contentType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+          sizeBytes: 4,
+        }],
+      }),
+    },
+  );
+
+  await agent.run("Create a PowerPoint about Kubernetes");
+  assert.ok(offeredTools[0]?.some((tool) => tool.function.name === "create_artifact"));
+  assert.equal(offeredTools[1], undefined);
+});
+
 test("offers web search for freshness-sensitive questions", () => {
   assert.equal(shouldOfferWebSearch("What is the latest AI news?"), true);
   assert.equal(shouldOfferWebSearch("Who is the current prime minister?"), true);
@@ -414,4 +527,79 @@ test("offers web and code tools together when both are needed", async () => {
     ["execute_code", "web_search"],
     ["execute_code", "web_search"],
   ]);
+});
+
+test("retries artifact creation once after web search returns no file", async () => {
+  let completion = 0;
+  let execution = 0;
+  const toolChoices: unknown[] = [];
+  const agent = new ConversationAgent(
+    {
+      complete: async (_messages, tools, toolChoice) => {
+        toolChoices.push(toolChoice);
+        completion += 1;
+        if (completion === 1) {
+          return {
+            role: "assistant",
+            content: null,
+            tool_calls: [{
+              id: "search-1",
+              type: "function",
+              function: {
+                name: "web_search",
+                arguments: JSON.stringify({ query: "latest solar data", topic: "general" }),
+              },
+            }],
+          };
+        }
+        if (completion <= 3) {
+          return {
+            role: "assistant",
+            content: null,
+            tool_calls: [{
+              id: `artifact-${completion}`,
+              type: "function",
+              function: {
+                name: "create_artifact",
+                arguments: JSON.stringify({
+                  language: "python",
+                  code: "open('/tmp/outputs/solar.pptx', 'wb').write(b'deck')",
+                }),
+              },
+            }],
+          };
+        }
+        assert.equal(tools, undefined);
+        return { role: "assistant", content: "I created and attached the presentation." };
+      },
+    },
+    {
+      execute: async () => {
+        execution += 1;
+        return {
+          kind: "success" as const,
+          stdout: "",
+          stderr: "",
+          exitCode: 0,
+          durationMs: 10,
+          artifacts: execution === 1 ? [] : [{
+            name: "solar.pptx",
+            url: "http://localhost:8091/objects/123e4567-e89b-42d3-a456-426614174000/solar.pptx",
+            contentType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            sizeBytes: 4,
+          }],
+        };
+      },
+    },
+    { search: async (input) => ({ query: input.query, results: [] }) },
+  );
+
+  const result = await agent.run("Create a PowerPoint with the latest solar data");
+  assert.equal(result.executions.length, 2);
+  assert.deepEqual(toolChoices.slice(0, 3), [
+    { type: "function", function: { name: "web_search" } },
+    { type: "function", function: { name: "create_artifact" } },
+    { type: "function", function: { name: "create_artifact" } },
+  ]);
+  assert.equal(toolChoices[3], "auto");
 });
